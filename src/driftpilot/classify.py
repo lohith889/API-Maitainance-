@@ -69,9 +69,18 @@ class Finding(_Model):
     source: Literal["probe", "runtime"] = "probe"
 
 
-def classify(changes: list[Change], usage: UsageIndex, cfg: DriftConfig) -> list[Finding]:
-    """One ``Finding`` per change, most severe first (then by api, endpoint and path)."""
-    classifier = _Classifier(usage, cfg.config_dir)
+def classify(
+    changes: list[Change],
+    usage: UsageIndex,
+    cfg: DriftConfig,
+    *,
+    source: Literal["probe", "runtime"] = "probe",
+) -> list[Finding]:
+    """One ``Finding`` per change, most severe first (then by api, endpoint and path).
+
+    ``source`` says where the changes came from: a probe, or the runtime watcher.
+    """
+    classifier = _Classifier(usage, cfg.config_dir, source)
     return sort_findings([classifier.classify(change) for change in changes])
 
 
@@ -129,8 +138,11 @@ class _Verdict:
 
 
 class _Classifier:
-    def __init__(self, usage: UsageIndex, root: Path) -> None:
+    def __init__(
+        self, usage: UsageIndex, root: Path, source: Literal["probe", "runtime"] = "probe"
+    ) -> None:
         self.root = root
+        self.source = source
         self.used = usage.used_endpoints()
         self.reads: dict[tuple[str, str], list[FieldRead]] = defaultdict(list)
         for read in usage.reads:
@@ -152,6 +164,7 @@ class _Classifier:
             severity=verdict.severity,
             usages=_sorted_refs(verdict.usages),
             fix=verdict.plan,
+            source=self.source,
         )
 
     def _verdict(self, c: Change) -> _Verdict:
@@ -277,10 +290,10 @@ class _Classifier:
         worst: Severity = "SAFE"
         every_unsafe_read_coercible = True
         for read in affected:
-            severity, coercible = _type_rule(old, new, read.context, exact=read.path == c.path)
+            severity, cast = type_rule(old, new, read.context, exact=read.path == c.path)
             if _RANK[severity] < _RANK[worst]:
                 worst = severity
-            if severity != "SAFE" and not coercible:
+            if severity != "SAFE" and cast is None:
                 every_unsafe_read_coercible = False
         change = f"{_types(old)} -> {_types(new)}"
         field = last_segment(c.path or "") or ""
@@ -328,8 +341,8 @@ class _Classifier:
     def _auth(self, c: Change) -> _Verdict:
         sites = self.auth[c.api]
         old, new = c.old or {}, c.new or {}
-        old_sites = [s for s in sites if _uses_placement(s, old)]
-        new_sites = [s for s in sites if _uses_placement(s, new)]
+        old_sites = [s for s in sites if uses_placement(s, old)]
+        new_sites = [s for s in sites if uses_placement(s, new)]
         dynamic = [s for s in sites if not s.literal]
         refs = [self._site_ref(s) for s in (*old_sites, *new_sites, *dynamic)]
         move = f"{_placement(old)} -> {_placement(new)}"
@@ -440,36 +453,41 @@ def _may_hide(read: FieldRead, path: str | None) -> bool:
         return True
 
 
-def _type_rule(
+def type_rule(
     old: frozenset[str], new: frozenset[str], context: str, *, exact: bool
-) -> tuple[Severity, bool]:
-    """Severity of one read after a type change, and whether wrapping it in a cast fixes it."""
+) -> tuple[Severity, str | None]:
+    """Severity of one read after a type change, and the cast that fixes it (or None).
+
+    The cast is the name of the builtin to wrap the read in: ``"str"``, ``"int"`` or
+    ``"float"``. A read that needs no fix is SAFE; one that no cast fixes has cast None.
+    """
     if not exact:
         # A read below the path: it needs the value to still be an object or an array.
-        return ("BREAKING", False) if not new & _CONTAINERS else ("RISKY", False)
+        return ("BREAKING", None) if not new & _CONTAINERS else ("RISKY", None)
     if not old or not old <= _SCALARS:
-        return "RISKY", False  # e.g. an object that became a string: no rule says it is fine
+        return "RISKY", None  # e.g. an object that became a string: no rule says it is fine
     if new & _CONTAINERS:  # scalar -> object / array
-        return ("BREAKING" if context in _BREAKS_ON_CONTAINER else "RISKY"), False
+        return ("BREAKING" if context in _BREAKS_ON_CONTAINER else "RISKY"), None
     # scalar -> scalar
     if context in ("format", "numeric_cast"):
-        return "SAFE", False
+        return "SAFE", None
     if context == "concat_str" or (context == "add_unknown" and old <= {"str"}):
-        return ("BREAKING", True) if new - {"str"} else ("RISKY", False)
+        return ("BREAKING", "str") if new - {"str"} else ("RISKY", None)
     if context == "arithmetic" or (context == "add_unknown" and old <= _NUMBERS):
         if "str" in new:
-            return "BREAKING", True
+            return "BREAKING", "int" if old == {"int"} else "float"
         if old == {"int"} and "float" in new and new <= _NUMBERS:
-            return "RISKY", False
+            return "RISKY", None
         if "float" in old and new == {"int"}:
-            return "SAFE", False
-        return "RISKY", False
+            return "SAFE", None
+        return "RISKY", None
     if context == "iterate":
-        return ("RISKY" if new & {"str", "array"} else "BREAKING"), False
-    return "RISKY", False  # compare, bool_test, passed, stored, other
+        return ("RISKY" if new & {"str", "array"} else "BREAKING"), None
+    return "RISKY", None  # compare, bool_test, passed, stored, other
 
 
-def _uses_placement(site: AuthSite, placement: dict) -> bool:
+def uses_placement(site: AuthSite, placement: dict) -> bool:
+    """True if a literal auth site passes the credential the way ``placement`` describes."""
     kind, name = placement.get("placement"), placement.get("name")
     if not site.literal or not isinstance(name, str):
         return False

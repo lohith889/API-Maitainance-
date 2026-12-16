@@ -2,7 +2,7 @@
 
 **Find third-party API changes that will break your code, before production does, and patch the simple ones automatically.**
 
-> **Status: in development.** `snapshot`, `scan`, `check` and `accept` work; `fix` (including `--llm`), the runtime watcher and webhook handler tracing are still being built. This README describes the planned v1. It is being built in phases (see [CLAUDE.md](CLAUDE.md)), and each phase's progress is tracked there. If a command below doesn't work yet, its phase hasn't shipped.
+> **Status: v0.1.0, feature complete.** Every command, the runtime watcher, webhook handler tracing, `fix --llm` and the end-to-end demo work, and the whole test suite passes (`python -m pytest -q`). Two things have not been exercised for real: the code has only been run on Python 3.14 (it is written for 3.10+, checked statically, and CI should run it on 3.10), and `fix --llm` has been tested against the Anthropic SDK's request shape and a mock transport, never against the live API. How it was built, phase by phase, is in [CLAUDE.md](CLAUDE.md).
 
 ---
 
@@ -41,26 +41,27 @@ Example output (the demo provider after it moves from v1 to v2):
 ```text
 $ driftpilot check
 payflow.list_invoices
-┏━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━┓
-┃ Severity ┃ Change                          ┃ Fix                            ┃ Used at                ┃
-┡━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━┩
-│ BREAKING │ field_renamed                   │ auto / rename_key              │ consumer/billing.py:31 │
-│          │ $.data[].amount →               │ Rename the key amount ->       │                        │
-│          │ $.data[].amount_due             │ amount_due at 1 place.         │                        │
-│          │ int → int                       │                                │                        │
-│ BREAKING │ type_changed                    │ auto / type_coerce             │ consumer/billing.py:36 │
-│          │ $.data[].number                 │ Field number changed type (str │                        │
-│          │ str → int                       │ -> int): wrap the reads that   │                        │
-│          │                                 │ need it in a conversion.       │                        │
-│ SAFE     │ field_added                     │ none                           │                        │
-│          │ $.data[].currency               │ New field; nothing in your     │                        │
-│          │ str                             │ code depends on it.            │                        │
-│ SAFE     │ field_removed                   │ none                           │                        │
-│          │ $.data[].memo                   │ No code reads this field.      │                        │
-│          │ str                             │                                │                        │
-└──────────┴─────────────────────────────────┴────────────────────────────────┴────────────────────────┘
+┌──────────┬─────────────────────────────┬─────────────────────────────┬────────────────────────┐
+│ Severity │ Change                      │ Fix                         │ Used at                │
+├──────────┼─────────────────────────────┼─────────────────────────────┼────────────────────────┤
+│ BREAKING │ field_renamed               │ auto / rename_key           │ consumer/billing.py:31 │
+│          │ $.data[].amount →           │ Rename the key amount ->    │                        │
+│          │ $.data[].amount_due         │ amount_due at 1 place.      │                        │
+│          │ int → int                   │                             │                        │
+│ BREAKING │ type_changed                │ auto / type_coerce          │ consumer/billing.py:36 │
+│          │ $.data[].number             │ Field number changed type   │                        │
+│          │ str → int                   │ (str -> int): wrap the      │                        │
+│          │                             │ reads that need it in a     │                        │
+│          │                             │ conversion.                 │                        │
+│ SAFE     │ field_added                 │ none                        │                        │
+│          │ $.data[].currency           │ New field; nothing in your  │                        │
+│          │ str                         │ code depends on it.         │                        │
+│ SAFE     │ field_removed               │ none                        │                        │
+│          │ $.data[].memo               │ No code reads this field.   │                        │
+│          │ str                         │                             │                        │
+└──────────┴─────────────────────────────┴─────────────────────────────┴────────────────────────┘
 Summary: 2 breaking, 0 risky, 2 safe
-Report: .driftpilot/reports\drift-report.md
+Report: .driftpilot/reports/drift-report.md
 ```
 
 `check` exits 1 here (`--fail-on breaking` is the default) and also writes `drift-report.md` (written to work as a pull request body) and `drift-report.json`.
@@ -149,7 +150,16 @@ The repository ships a fake payments API, "PayFlow", that can switch between thr
 python demo/run_demo.py
 ```
 
-The script copies the billing app to `demo/.work/`, so your checkout stays clean and the demo can be re-run. It then walks through:
+The script copies the billing app to `demo/.work/` (so your checkout stays clean and the demo can be re-run), starts the fake API on a free local port, runs the stages below, prints every command with its output and exit code, and stops the server again. It checks what each stage should do and exits 0 only if all of it happened; the last lines are a checklist. It needs the `demo` extra (`pip install -e ".[demo]"`, included in `.[dev,demo]`) and no network access beyond `127.0.0.1`.
+
+| Flag | Effect |
+|---|---|
+| `--non-interactive` | Never pause. (Without it the script waits for Enter between stages, but only when stdin is a terminal.) |
+| `--keep` | Leave `demo/.work/` in place afterwards, so you can look at the baseline, reports and the patched `billing.py`. Otherwise it is deleted. |
+| `--port N` | Use this port instead of a free one. |
+| `--llm` | Also run `driftpilot fix --llm` after the v3 rollback. Without Anthropic credentials (or the `llm` extra) that step is reported as skipped; with them it has to succeed (exit 0, consumer tests passing) or the demo fails. |
+
+The stages:
 
 | Stage | Provider behaviour | What DriftPilot does |
 |---|---|---|
@@ -227,8 +237,8 @@ llm:
 |---|---|---|
 | `driftpilot snapshot [--api A] [--endpoint E] [--force]` | Probe and write baseline contracts (webhooks: from their sample files). Refuses to overwrite without `--force`. An endpoint whose probe fails is reported and gets no baseline. If the configured auth is rejected but an alternative works, it says so. Also writes `.driftpilot/.gitignore`. | 0 ok · 1 some endpoints failed · 2 tool/config error |
 | `driftpilot scan [--json]` | Usage scan only. No network access. Prints a per-endpoint table (call sites, reads, unresolved reads, auth sites, paging loops) and writes `.driftpilot/usage.json`: where each endpoint is called and which fields are read, with file, line, path, access, context, reason and (for an unresolved read) the path of the value it lost, but no byte offsets. With `--json` the document is also printed to stdout and the table moves to stderr. | 0 · 2 |
-| `driftpilot check [--fail-on breaking\|risky\|never] [--offline] [--events PATH]` | Probe (saving `.driftpilot/observed/`), diff against the baselines, scan your code, classify, and write `.driftpilot/reports/drift-report.md` and `.json`. Warns about endpoints with no baseline. `--offline` reuses the last observed contracts instead of probing. `--events` (runtime drift events) is not available yet. An endpoint that can't be probed is a RISKY `endpoint_unreachable` finding. | 0 nothing at/above threshold · 1 findings at/above threshold · 2 tool/config error |
-| `driftpilot fix [--dry-run] [--llm] [--no-verify]` | Apply fixes for the current findings, verify, and roll back on failure. Writes `.driftpilot/reports/fix.patch`. | 0 everything fixed and verified · 1 findings remain or rolled back · 2 tool/config error |
+| `driftpilot check [--fail-on breaking\|risky\|never] [--offline] [--events PATH]` | Probe (saving `.driftpilot/observed/`), diff against the baselines, scan your code, classify, and write `.driftpilot/reports/drift-report.md` and `.json`. Warns about endpoints with no baseline. `--offline` reuses the last observed contracts instead of probing. `--events PATH` also merges the drift the runtime watcher saw in real traffic (see below); a missing file is a warning, not an error. An endpoint that can't be probed is a RISKY `endpoint_unreachable` finding. | 0 nothing at/above threshold · 1 findings at/above threshold · 2 tool/config error |
+| `driftpilot fix [--dry-run] [--llm] [--no-verify]` | Needs a prior `check`. Applies the `auto` fixes (rename a key, cast a changed type, move auth), re-scans to confirm each finding is now SAFE, runs `verify.test_command`, and **rolls back every file** if any step fails. Findings with no automatic fix stay, with a suggestion. `--dry-run` only writes the patch (and never calls Claude). Writes `.driftpilot/reports/fix.patch` (kept for review even after a rollback; a credential written in your code is shown as `***`). **`--llm`** then asks Claude to rewrite, one function at a time, the code that holds a finding no mechanical fixer could handle (a paging loop, an uncertain rename, a removed field). It needs `pip install 'driftpilot[llm]'` and credentials (`ant auth login`, or `ANTHROPIC_API_KEY`); without them those findings just stay, with the note `LLM unavailable: ...`. Claude's rewrite goes through the same gates as every other fix: a fresh scan must show the finding resolved and your tests must pass, or all files, the mechanical fixes included, are rolled back. | 0 everything fixed and verified, or nothing to fix · 1 findings remain or rolled back · 2 tool/config error (including a missing `check`) |
 | `driftpilot accept [--api A] [--endpoint E]` | Observed contract → baseline. The old baseline goes to `history/<UTC time>/`. Refuses (exit 2) to accept a contract whose probe failed, since that would hide real drift. Says so when there is nothing to accept. | 0 · 2 |
 
 All commands take `--config PATH` / `-c PATH` (default `./driftpilot.yaml`), either before or after the command: `driftpilot -c x.yaml check` and `driftpilot check -c x.yaml` are the same. If both are given, the one after the command wins.
@@ -246,11 +256,23 @@ client = instrument(httpx.Client(base_url="https://api.payflow.example"), config
 observe(payload, config="driftpilot.yaml", api="payflow", endpoint="invoice_paid")
 ```
 
-The watcher **fails open**: any internal error is swallowed and your request proceeds untouched. It logs each distinct drift once, and an event holds only paths, types and change kinds. Bodies, query strings and headers are never logged. `driftpilot check --events .driftpilot/events.jsonl` merges runtime findings into the report.
+The watcher **fails open**: any internal error is swallowed and your request proceeds untouched (a baseline that cannot be loaded just turns it off, with a warning). It logs each distinct drift once, and an event holds only paths, types and change kinds. Bodies, query strings, headers and concrete URLs are never logged. For `httpx.AsyncClient` use `instrument_async`.
+
+What it reports from a single response: a field that was always present and is now missing, a rename, a type change, a field that became nullable, and a changed status. It does not report new fields or fields that were only sometimes present, because one response can't tell. An error response (non-2xx) is only checked for its status, and outages and rate limits (5xx, 408, 425, 429) are ignored altogether: they are not a change of behavior, and a logged event would be reported again by every `check --events`. A 401, 403, 404 or 410 is reported. Options: `api="payflow"` (otherwise the API is found from the request's host), `sample_rate=0.1` to look at a share of the responses, and `events_path=` (default `<state_dir>/events.jsonl`).
+
+`driftpilot check --events .driftpilot/events.jsonl` classifies those changes against your code like any other (they are marked **runtime** in the reports). `fix` works from what a probe sees, so a runtime-only finding is something to look at now, and gets fixed once the change reaches the endpoint you probe. A change the probe reported too is shown once, as the probe's. After `driftpilot accept`, older events that describe drift the new baseline already contains are ignored.
+
+**Webhooks.** A `kind: webhook` endpoint has no URL to probe: its baseline comes from the sample files, and `observe()` checks each inbound payload (the parsed JSON, or the raw `bytes`/`str` body a web framework gives you) against it. If the endpoint names a `handler` (`src/webhooks.py:on_invoice_paid`), `scan` treats that function's first parameter as the payload, so `payload["data"]["amount"]` counts as a read of the webhook and `check` can rate drift in it BREAKING, RISKY or SAFE (and `fix` can edit the handler). The handler file must be under `code.paths`.
 
 ## CI
 
-[examples/github-workflow.yml](examples/github-workflow.yml) is a scheduled workflow that runs `driftpilot check` daily. On BREAKING findings it runs `driftpilot fix` and opens a pull request with the drift report as the PR body. It's an example to adapt and isn't run by this repository.
+[examples/github-workflow.yml](examples/github-workflow.yml) is a GitHub Actions workflow for the repository that *calls* the API. It runs daily (and on demand) and:
+
+1. runs `driftpilot check --fail-on breaking`;
+2. on exit 1 (BREAKING findings) runs `driftpilot fix`, and if that kept a verified patch, runs `driftpilot accept`, pushes a branch and opens a pull request with `gh pr create --body-file .driftpilot/reports/drift-report.md`;
+3. if `fix` could not repair everything (a pagination change, say) or `check` itself failed (exit 2), uploads `.driftpilot/reports/` as a build artifact and fails the job, so that a person looks at it.
+
+The sandbox key comes from a repository secret and reaches DriftPilot only as the environment variable your `driftpilot.yaml` names. Adapt the install step, the base URL and the secret's name. It's an example: this repository doesn't run it.
 
 ## Safety and privacy
 
@@ -259,7 +281,7 @@ The watcher **fails open**: any internal error is swallowed and your request pro
 - **Secrets stay in the environment.** Auth values are never written to contracts, reports, events, logs or prompts.
 - **Example values are stored as truncated SHA-256 hashes.** Low-entropy values (small numbers, enums) can be guessed from their hashes. For sensitive APIs, set `probe.store_examples: false` (rename detection then relies on names and types).
 - **Fixes are all-or-nothing.** DriftPilot only edits files under `code.paths`, and rolls everything back if parsing, re-scanning or your tests fail.
-- **Claude is opt-in** (`fix --llm`). It receives only the affected function and a description of the change, with secrets redacted. Credentials: run `ant auth login`, or set `ANTHROPIC_API_KEY`.
+- **Claude is opt-in** (`fix --llm`; no client is created without it). It receives only the affected function and a description of the change (paths and types, never values), with secrets redacted, in one request per function. Its answer is used only if it keeps the function's name and parameters, defines nothing else, adds no imports and parses. Credentials: run `ant auth login`, or set `ANTHROPIC_API_KEY`.
 
 ## Limitations
 
@@ -306,7 +328,9 @@ tests/
 [plan.md](plan.md) gives an overview of the build plan. The interfaces between modules and the tests that gate each phase are in [CLAUDE.md](CLAUDE.md).
 
 ```bash
-python -m pytest -q          # full suite (includes the e2e demo test)
-python -m pytest -q -m "not e2e"
+python -m pytest -q                # full suite, including the e2e tests (about 25 s more)
+python -m pytest -q -m "not e2e"   # without them
+python -m pytest -q -m e2e         # only the end-to-end demo: a real local uvicorn server,
+                                   # the CLI as subprocesses, and run_demo.py
 ruff check .
 ```

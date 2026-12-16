@@ -1,7 +1,7 @@
 """The ``driftpilot`` command line (CLAUDE.md section 4.13).
 
-Implemented so far: ``snapshot`` (Phase 2) and ``scan``, ``check`` and ``accept`` (Phase 6).
-``fix`` prints ``not implemented yet (phase 7)`` and exits 2 until its phase replaces it.
+Commands: ``snapshot``, ``scan``, ``check``, ``fix`` and ``accept``. ``fix --llm`` adds
+Claude-assisted fixes (opt-in).
 
 Exit codes: 0 ok, 1 findings or endpoint failures, 2 tool or config errors.
 """
@@ -26,7 +26,7 @@ from rich.text import Text
 
 from driftpilot import probe, report
 from driftpilot import usage as usage_scanner
-from driftpilot.classify import Finding
+from driftpilot.classify import Finding, sort_findings
 from driftpilot.classify import classify as classify_changes
 from driftpilot.config import ApiConfig, ConfigError, DriftConfig, EndpointConfig, load_config
 from driftpilot.contract import (
@@ -38,6 +38,8 @@ from driftpilot.contract import (
     utc_timestamp,
 )
 from driftpilot.diff import Change, diff_contracts
+from driftpilot.fixers import FixOutcome, attach_suggestions, run_fix
+from driftpilot.watch import runtime_findings
 
 app = typer.Typer(
     name="driftpilot",
@@ -392,9 +394,6 @@ def check(
     """Probe, diff against the baselines, and rate each change for this codebase."""
     with _exit_2_on_errors():
         cfg = load_config(_config_path(ctx, config))
-        if events is not None:
-            _error("--events is not implemented yet (phase 8)")
-            raise typer.Exit(code=2)
         store = ContractStore(cfg.state_dir)
         _ensure_state_gitignore(cfg.state_dir)
 
@@ -413,6 +412,9 @@ def check(
         for warning in index.warnings:
             _warn(warning)
         findings = classify_changes(changes, index, cfg)
+        if events is not None:
+            findings = _merge_runtime(cfg, events, index, baselines, findings)
+        attach_suggestions(findings, index, cfg)
 
         reports = cfg.state_dir / "reports"
         stamp, secrets = utc_timestamp(), cfg.secret_values()
@@ -424,6 +426,25 @@ def check(
 
     report.render_terminal(findings, console, report_path=Path(_display_path(markdown_path)))
     raise typer.Exit(code=1 if _fails(findings, fail_on) else 0)
+
+
+def _merge_runtime(
+    cfg: DriftConfig,
+    events: Path,
+    index: usage_scanner.UsageIndex,
+    baselines: dict[tuple[str, str], Contract],
+    findings: list[Finding],
+) -> list[Finding]:
+    """Add the findings from real traffic that the probes did not report themselves."""
+    if not events.is_file():
+        _warn(
+            f"no events file at {_display_path(events)}; nothing to merge "
+            "(the watcher only creates it when it sees drift)"
+        )
+        return findings
+    known = {f.id for f in findings}
+    runtime = runtime_findings(cfg, events, index, baselines, known)
+    return sort_findings([*findings, *runtime])
 
 
 def _observe(
@@ -471,7 +492,85 @@ def fix(
     ] = False,
 ) -> None:
     """Apply verified fixes for the current findings, rolling back on failure."""
-    _not_implemented(7)
+    with _exit_2_on_errors():
+        cfg = load_config(_config_path(ctx, config))
+        store = ContractStore(cfg.state_dir)
+        baselines = store.all("baseline")
+        if not baselines:
+            _error("no baseline contracts found; run driftpilot snapshot first")
+            raise typer.Exit(code=2)
+        changes: list[Change] = []
+        for baseline in baselines:
+            observed = store.load("observed", baseline.api, baseline.endpoint_id)
+            if observed is None:
+                _error(
+                    f"no observed contract for {baseline.api}.{baseline.endpoint_id}; "
+                    "run driftpilot check first"
+                )
+                raise typer.Exit(code=2)
+            changes.extend(diff_contracts(baseline, observed))
+
+        # A fresh scan, in this process: the byte offsets it records are what the fixers edit.
+        index = usage_scanner.scan(cfg)
+        for warning in index.warnings:
+            _warn(warning)
+        findings = classify_changes(changes, index, cfg)
+        attach_suggestions(findings, index, cfg)
+        outcome = run_fix(
+            cfg, findings, index, dry_run=dry_run, verify=not no_verify, use_llm=llm
+        )
+
+    _print_fix(cfg, findings, outcome, dry_run=dry_run, verify=not no_verify)
+    raise typer.Exit(code=1 if outcome.remaining or outcome.rolled_back else 0)
+
+
+def _finding_label(finding: Finding) -> str:
+    change = finding.change
+    where = f" {change.path}" if change.path else ""
+    if change.new_path:
+        where += f" -> {change.new_path}"
+    return f"{change.api}.{change.endpoint_id} {change.kind}{where}"
+
+
+def _print_fix(
+    cfg: DriftConfig, findings: list[Finding], outcome: FixOutcome, *, dry_run: bool, verify: bool
+) -> None:
+    by_id = {f.id: f for f in findings}
+    if not any(f.severity != "SAFE" for f in findings):
+        console.print("Nothing to fix: no BREAKING or RISKY findings.")
+        return
+    if dry_run:
+        console.print("Dry run: no file was changed. These findings would be fixed:")
+    for finding_id in outcome.applied:
+        verb = "would fix" if dry_run else "fixed"
+        console.print(
+            f"[green]{verb}[/] {escape(_safe_text(_finding_label(by_id[finding_id])))}",
+            soft_wrap=True,
+        )
+        note = outcome.notes.get(finding_id, "")
+        if note.startswith("fixed by Claude"):
+            console.print(f"    {escape(_safe_text(note))}", soft_wrap=True)
+    for finding_id in outcome.remaining:
+        finding = by_id[finding_id]
+        note = outcome.notes.get(finding_id, "")
+        console.print(
+            f"[yellow]remains[/] {escape(_safe_text(_finding_label(finding)))}: "
+            f"{escape(_safe_text(note))}",
+            soft_wrap=True,
+        )
+        if finding.fix.suggestion:
+            for line in finding.fix.suggestion.splitlines():
+                console.print(f"    {escape(_safe_text(line))}", soft_wrap=True)
+    if outcome.rolled_back:
+        console.print("[bold red]Rolled back:[/] every file is exactly as it was.")
+        if outcome.verify_returncode not in (None, 0) and outcome.verify_output:
+            console.print("Output of the verify command (last lines):")
+            for line in outcome.verify_output.splitlines():
+                console.print(f"    {escape(_safe_text(line))}", soft_wrap=True)
+    elif outcome.applied and not dry_run and verify and cfg.resolved_test_command() is None:
+        _warn("no verify command is configured (verify.test_command): the fix was not tested")
+    patch = cfg.state_dir / "reports" / "fix.patch"
+    console.print(f"Patch: {escape(_display_path(patch))}", soft_wrap=True)
 
 
 @app.command()

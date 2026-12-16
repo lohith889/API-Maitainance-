@@ -75,7 +75,7 @@ def render_terminal(
         for finding in group:
             table.add_row(
                 Text(finding.severity, style=_STYLES[finding.severity]),
-                Text(_change_text(finding.change, arrow)),
+                Text(_change_text(finding, arrow)),
                 Text(_fix_text(finding)),
                 Text(_usage_text(finding.usages)),
             )
@@ -94,9 +94,11 @@ def render_terminal(
         console.print(Text(f"Report: {report_path}"), soft_wrap=True)
 
 
-def _change_text(change: Change, arrow: str) -> str:
+def _change_text(finding: Finding, arrow: str) -> str:
     """kind, then the field, then what changed, one per line."""
-    lines = [change.kind, _field_text(change, arrow), change_values(change, arrow)]
+    change = finding.change
+    kind = f"{change.kind} (runtime)" if finding.source == "runtime" else change.kind
+    lines = [kind, _field_text(change, arrow), change_values(change, arrow)]
     return "\n".join(line for line in lines if line)
 
 
@@ -210,6 +212,12 @@ def _markdown_finding(finding: Finding) -> list[str]:
     if change.kind == "field_renamed":
         kind += f" (confidence {change.confidence:.2f})"
     lines = [heading, "", f"- **Change:** {kind}"]
+    if finding.source == "runtime":
+        lines.append(
+            "- **Source:** runtime (seen in real traffic, not by a probe). "
+            "`driftpilot fix` acts on what a probe sees, so it applies once the change "
+            "reaches the endpoint you probe."
+        )
     values = change_values(change)
     if values:
         lines.append(f"- **Old → new:** {values}")

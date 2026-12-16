@@ -1291,10 +1291,45 @@ Agents tick a phase only when its gate passes.
 - [x] Phase 4: Usage scanner A
 - [x] Phase 5: Usage scanner B (interprocedural)
 - [x] Phase 6: Classify, report, `scan`/`check`/`accept`
-- [ ] Phase 7: Fixers & `fix`
-- [ ] Phase 8: Runtime watcher & webhooks
-- [ ] Phase 9: Claude-assisted fixes
-- [ ] Phase 10: E2E demo, CI example, docs
+- [x] Phase 7: Fixers & `fix`
+- [x] Phase 8: Runtime watcher & webhooks
+- [x] Phase 9: Claude-assisted fixes
+- [x] Phase 10: E2E demo, CI example, docs
+
+### Current state (updated 2026-12-16)
+
+**All eleven phases (0-10) are done and ticked.** Gate output at this point: `python -m pytest -q` gives 753 passed (748 before phase 10 plus 5 e2e), `ruff check .` gives "All checks passed!", and `python demo/run_demo.py --non-interactive` exits 0 with "All 20 checks passed: every stage behaved as expected."
+
+| Area | Where | Tests |
+|---|---|---|
+| Config, shapes, contracts | `config.py`, `shape.py`, `contract.py` | `test_config` 32, `test_shape` 18, `test_contract` 16 |
+| Demo provider, prober, `snapshot` | `demo/provider/app.py`, `probe.py` | `test_provider` 9, `test_probe` 35, `test_demo_consumer` 3 |
+| Diff engine | `diff.py` | `test_diff` 36 |
+| Usage scanner (incl. no-silent-loss rule J, webhook handler seeds) | `usage.py` | `test_usage` 248 |
+| Classify, reports, `scan`/`check`/`accept` | `classify.py`, `report.py`, `cli.py` | `test_classify` 94, `test_report` 13, `test_cli` 19 |
+| Fixers and `fix` (incl. `--llm`) | `fixers/` (`edit`, `rename_key`, `type_coerce`, `auth_move`, `pagination`, `llm`) | `test_fixers` 95, `test_llm` 39 |
+| Runtime watcher, webhooks, `check --events` | `watch.py` | `test_watch` 47 |
+| Verification pass | all of the above | `test_coverage_gaps` 44 |
+| End-to-end demo, CI example | `demo/run_demo.py`, `examples/github-workflow.yml` | `test_e2e` 5 (marker `e2e`) |
+
+**What has been run for real, not only in tests.** The §5.4 demo flow (v1 snapshot, v2 `check`/`fix`/`accept`, v3 `check`, `fix`, `fix --llm`) was run against a live uvicorn server with the demo consumer's own pytest as the verify command, after each of phases 7, 8 and 9 (only the Claude reply was faked). The package installs from `pyproject.toml` into a clean venv and the whole suite passes against that installed wheel. The Claude call was run through the real `anthropic` SDK against a mock transport (see D77).
+
+**What has not been done.**
+- Python 3.10 has not been run: only 3.14 is installed on the dev machine. It was checked statically (`vermin` reports 3.10 as the minimum; every file parses with `feature_version=(3, 10)`). CI should run the suite on 3.10.
+- No real Anthropic request has ever been made: no credentials were spent. Everything about `--llm` is verified against the SDK's request shape and a mock transport, not against the live API. `run_demo.py --llm` is the way to try it once credentials exist.
+- `examples/github-workflow.yml` is valid YAML and has the required commands (a test checks that), but it has never run on GitHub Actions.
+
+**Git.** One commit, `3918267`, covers phases 0–6. Everything after it (phases 7, 8 and 9, the review fixes of D56 and D73–D76, `tests/test_coverage_gaps.py`) is **uncommitted**, by the user's instruction ("commit later"). `.gitattributes` holds `* -text`, so git stores bytes as they are and never rewrites line endings (the demo files and the fixers are byte-exact).
+
+**Decisions waiting for the user.** Every entry in §9 is pending review except D30 (accepted), D38 (decided: no `httpx2`) and D62 (accepted). The ones most worth a look: D47 (conservative unresolved reads), D55 (calls into classes and methods are unresolved), D61 and D62 (what the scanner follows, and `lost_path` narrowing the S7 rule), D73 (outages are not drift: a deviation from §4.12), D78 to D80 (how `--llm` is gated and what counts as fixed), D82 (two Phase 7 tests replaced in phase 9, against rule 4, as D65 had announced).
+
+**Known gaps (accepted, listed in D61).** Two tracked JSON arrays added with `+`; values handed to other libraries that build a structure (`pandas.DataFrame(rows)`); anything dynamic (`eval`, most of `getattr`). Runtime-only findings (`check --events`) are advisory: `fix` works from probe contracts (D74).
+
+**Conventions an agent needs (learned the hard way).**
+- Run tools through `.venv/Scripts/python.exe -m ...` (Windows, Python 3.14). `--config/-c` works before and after a command (D56).
+- Line endings are mixed on purpose, and every edit must keep each file's own: `cli.py`, `probe.py`, `tests/test_config.py` and `tests/test_probe.py` are CRLF; the rest are LF. Read and write them as bytes or with `newline=""`.
+- Never commit unless the user asks (§2 rule 6). Never delete, skip or weaken an earlier test (§2 rule 4); if one must change, record it in §9 first.
+- `usage.json`, reports, events and observed contracts live under `.driftpilot/` (gitignored by `snapshot`); no secret may appear in any of them (S1), which `tests/test_watch.py`, `test_llm.py` and `test_cli.py` check.
 
 ## 9. Decisions log
 
@@ -1516,3 +1551,109 @@ Silent-loss fix (2026-12-16). Requested by the user after D51; spec text in §4.
   - The S7 escalation therefore applies to a change at Q, above Q or below Q, and to every change when `lost_path` is None. Without this, ordinary code that builds output records from fields (`out.append({"id": inv["id"], "tags": [...]})`) would turn every finding on its endpoint RISKY.
   - This narrows the spec's "any unresolved read". It is still sound for what the scanner knows, and unresolved reads without a path keep the old behavior.
   - The de-duplication of reads now includes `lost_path`; otherwise two values lost by one expression would collapse into the first.
+
+Phase 7 implementation notes (2026-12-16). These are additions within the spec; nothing specified was renamed or removed. Pending user review.
+
+- **D63. Edit engine.**
+  - `FixResult` lives in `fixers.edit` (so the fixer modules can import it without a cycle) and is re-exported by `driftpilot.fixers`. Added: `check_overlaps`, `preview_edits` (every check of `apply_edits`, no writes; used by `--dry-run`) and `read_scanned` (a file's bytes, only if they still match the scan).
+  - Every edited file must have a recorded hash ("was not scanned" otherwise), lie under a `code.paths` root (compared by resolved path, so `consumer_evil/` is not under `consumer/`), and, when it is a `.py` file, still parse.
+  - Writes go through a temp file in the same directory and keep the file's permission bits. If a write fails half way, the files already replaced are put back and `EditError` is raised.
+  - Edits that touch the same bytes are rejected, including two insertions at one offset and an insertion inside a replaced range. An insertion at the start or end of a replaced range is fine.
+  - `unified_patch` keeps each line's own ending, so a CRLF file shows CRLF lines in its patch.
+- **D64. The fixers.**
+  - `rename_key` edits only the key literal of reads at exactly the renamed path. It skips the whole finding (reason given, nothing edited) if any literal is not a plain `"key"`/`'key'` (prefix, escape, implicit concatenation), no longer holds the old key, is shared with a read of another endpoint, or the new key would need escaping. A rename read only through a variable has no literal to edit and is skipped.
+  - `type_coerce` inserts `str(`/`int(`/`float(` before and `)` after each read that needs it (insertions only, so the read itself is never rewritten), using `classify.type_rule`, which now returns the cast to use (replacing the private `_type_rule`). If any non-SAFE read cannot be fixed by a cast, nothing is edited.
+  - `auth_move` handles each literal call separately: remove the old entry (first, middle, last or only entry; the whole keyword if it was the only entry), then put the new entry first in an existing `headers=`/`params=` literal (on its own line if that dict is multi-line) or append a new keyword after the last argument. A header value is `f"<scheme> {NAME}"` when the credential is a plain name or attribute chain, otherwise `"<scheme> " + <expr>`. Going the other way it takes the credential out of `f"Bearer {KEY}"` or `"Bearer " + KEY`.
+  - `auth_move` skips everything when any auth site of the API is not a literal, when the target keyword is not a dict literal, or when the result would not parse.
+  - `pagination` never edits. Its suggestion lists the old loop and a valid-Python sketch of the new one (`base_params` stands for the parameters you send today).
+- **D65. `run_fix`.**
+  - Findings are planned in classification order; an edit that overlaps an earlier fix leaves its finding in `remaining` ("conflicts with another fix").
+  - The fresh-scan check (every fixed finding must be SAFE) runs before the verify command, so a fix that did nothing is rolled back without running the tests.
+  - A timeout, or a verify command that cannot start, also rolls back. `FixOutcome` gained `verify_output` (the last 40 lines, redacted) for the CLI to show.
+  - `fix.patch` is written on every run: empty when nothing was edited, the attempted diff when everything was rolled back. Credentials set in the config are shown as `***` in it, so a patch with a hard-coded key is for reading, not for `git apply`.
+  - `use_llm=True` raises `NotImplementedError` and `fix --llm` exits 2, until phase 9.
+- **D66. Commands.**
+  - `fix` exits 2 with "run driftpilot check first" if a baseline has no observed contract, and also when there are no baselines at all.
+  - `check` now fills each finding's `suggestion` (rename and type changes show `before -> after` per place; auth shows the entry to move; pagination shows the new loop), so reports carry the suggestions.
+  - `fix` prints what was fixed, what remains with its note and suggestion, the tail of a failing verify output, and the patch path; with no verify command configured it says the fix was not tested.
+  - Public additions: `classify.type_rule`, `classify.uses_placement`, `usage.line_starts`.
+
+Verification pass over phases 0-7 (2026-12-16), requested by the user before phase 8. Pending user review.
+
+- **D67. What was checked, and what it found.**
+  - *Python 3.10.* Only 3.14 is installed here, so 3.10 was checked statically: `vermin` reports a minimum of 3.10 for `src`, `demo` and `tests`, and every file parses with `ast.parse(feature_version=(3, 10))`. The suite has not been run on 3.10 itself; CI should do that.
+  - *Packaging.* A non-editable `pip install .` into a clean venv contains every module (including `fixers/`), `driftpilot` and `python -m driftpilot` run from another directory, and the **whole suite passes against the installed wheel** (`.[dev,demo]`, 618 tests, ruff clean).
+  - *Coverage.* A branch-coverage run showed 94%; untested behavior was added to `tests/test_coverage_gaps.py` (44 tests) and coverage is now 96%. What remains is defensive code (OS read/write errors, impossible states).
+  - *One real bug.* `x = rows.pop()` on a tracked JSON array dropped the element silently, which D61 had said could not happen. It now evaluates to the element and records a read of `$.data[]` (access `get`).
+  - *Behaviors now covered that were only documented:* a later page that fails keeps the pages already read (connection error, HTTP error, non-JSON) and logs without the secret; a provider that repeats a page does not loop; offset paging stops at `total`; an alternative auth that fails differently does not end the search; an invalid base URL is a ConfigError; `handler` is rejected on http endpoints; `max_array_items < 0` raises; `check` against a webhook's sample files; `accept` refuses a failed probe and moves nothing; `fix` without baselines exits 2; a failing verify command's output is shown with the credential redacted; the CLI does not crash on an ASCII or cp1252 terminal and shows `->`; `auth_move` in a client constructor with `**` options; a file that cannot be read or is too deep to analyse is skipped with a warning.
+  - *Live run.* The v1 to v2 to v3 flow was run again against a real uvicorn server with the demo's own pytest as the verify command, after these changes: same results as in phase 7.
+
+Phase 8 implementation notes (2026-12-16). These are additions within the spec; nothing specified was renamed or removed. Pending user review.
+
+- **D68. What one response is trusted to show.**
+  - The response is turned into a one-sample contract that borrows the baseline's auth and pagination (probes judge those), diffed, and filtered to the five kinds of §4.12.
+  - A non-2xx response reports `status_changed` only: an error body's shape says nothing about the success shape.
+  - `field_removed` and `field_renamed` also need a baseline presence of at least 0.99 for the old path. Without that, a field the baseline saw in only some objects, appearing in a rename pair with a field the response happens to have, would give a false rename.
+  - A non-JSON body, an unmatched URL, an endpoint without a baseline and a method other than the endpoint's are ignored, as specified.
+- **D69. Matching and logging.**
+  - Without `api=`, the API is the one whose `base_url` host and port equal the request's. With `api=`, the host is not checked.
+  - The base URL's path is a prefix: a request outside it matches nothing. A template such as `/invoices/{id}` matches one segment per parameter, and the most specific template wins.
+  - An event's `path_template` is the configured template (`null` for a webhook), never the real path, which may hold an id.
+  - A fingerprint is recorded only after its line was written, so a failed write is retried by the next response. The log is guarded by a lock. Damaged lines in `events.jsonl` are skipped when it is read.
+  - Logging inside the hook records only the exception's type name, not its message, because an httpx error message can contain a URL with a secret. If the hook cannot be added, or the config or a baseline cannot be loaded, `instrument` logs a warning and returns the client unchanged.
+  - Public additions: `watch.runtime_findings` (used by `check`), `classify(..., source=)`.
+- **D70. `observe()`.** A payload that is not JSON at all (an arbitrary Python object, or a `bytes`/`str` body that does not parse) gives `[]`. A `bytes`, `bytearray` or `str` body is parsed first, because that is what a web framework hands over; without that, a raw body would be reported as drift at `$`. A JSON value that is not an object (`5`, `[]`, `None`) is reported as drift at `$`: a webhook that stopped sending an object has changed. The drift is returned even if the event cannot be written.
+- **D71. `check --events`.**
+  - Runtime changes are classified with `source="runtime"`. Changes whose id the probe already reported are dropped (the probe finding wins), repeated ids are shown once, and a change is dropped if it no longer differs from the current baseline: it was accepted, or the baseline never had that field. Without this, an old event would reappear after every `accept`.
+  - A missing events file is a warning and the check goes on. Events are not read unless `--events` is given.
+  - Runtime findings are marked `(runtime)` in the terminal and `**Source:** runtime` in Markdown, and count towards `--fail-on`.
+  - A runtime rename is scored from one response's example hashes and is often below the 0.7 auto-fix threshold, so it is usually `assisted`.
+- **D72. Webhook handlers.** A `handler` binds the first parameter of a top-level function in a file under `code.paths` to the webhook's whole payload (`$`). `scan` warns if the file is not under the code paths or the function is missing or has no parameter. `fix` can edit a handler like any other code.
+
+Review of the four Phase 8 choices (2026-12-16), requested by the user before phase 9. Each was checked against the code's behavior. Pending user review.
+
+- **D73. Outages are not drift (a deviation from §4.12, which lists `status_changed` without exception).** Checked first: one `503` in real traffic became a BREAKING runtime finding, stayed in `events.jsonl`, and failed `check --fail-on breaking` on every later run until the file was deleted. `observe` and the hook now ignore responses with status 500 or above, and 408, 425 and 429. A `401`, `403`, `404`, `410` or a redirect still counts: they mean auth moved, the endpoint went, or the URL changed.
+- **D74. Runtime findings are advisory for `fix`.** `fix` works from probe contracts (§4.13), so a runtime-only finding that says `auto / type_coerce` cannot be applied until a probe sees the change too. The Markdown report now says so on each runtime finding. The rename confidence from one response being low (often `assisted`) is kept: it is a property of one small sample, and the probe's contract rates the same change higher.
+- **D75. `observe()` accepts raw bodies** (see D70).
+- **D76. A missing `--events` file stays a warning.** The watcher creates the file only when it sees drift, so "no file" is normal in a quiet week. The warning now says that, so a typo in the path is easy to spot.
+
+Phase 9 implementation notes (2026-12-16). These are additions within the spec; nothing specified was renamed or removed. Pending user review.
+
+- **D77. The call was checked against the real SDK, and needed no change.** The `anthropic` package (2.21 at the time) was installed in a throwaway environment and then removed again. Findings:
+  - `client.beta.messages.parse` accepts `betas`, `fallbacks` and `output_format`, and has no `temperature`, `top_p` or `top_k` parameter at all. The skill documentation calls `output_format` deprecated on `messages.create`, but it is the documented argument of the `parse` helper.
+  - Run through the real SDK against a mock transport, the request is `POST /v1/messages` with the header `anthropic-beta: server-side-fallback-2026-07-01` and a body of `model` (`claude-opus-5-5`), `max_tokens`, `messages`, `fallbacks: "default"` and `output_config.format` (a JSON schema made from `FixProposal`). A realistic response parses into `parsed_output`; a `refusal` response carries `stop_details.category`.
+  - **`anthropic.Anthropic()` is constructed without error when no credentials exist and fails only at the first request**, with a `TypeError("Could not resolve authentication method ...")`. "LLM unavailable" must therefore also be detected at request time; see D79.
+  - The SDK is built on `httpx2`, not `httpx`; driftpilot never hands it an HTTP client, so nothing changes for us.
+- **D78. Where the stage sits in `run_fix`.**
+  - Mechanical fixes first. With `use_llm`, the state is then re-scanned and re-classified (file bytes and spans changed), and the assisted BREAKING/RISKY findings that remain go to Claude. Their edits are applied against the hashes of that fresh scan. `backup` keeps the original bytes of every file, so one restore undoes both stages.
+  - Every finding counted as fixed (mechanical or Claude's) must then be SAFE on yet another fresh scan, and the verify command must pass; otherwise everything is rolled back. A Claude proposal that parses but does not resolve its finding therefore rolls back the mechanical fixes too, and the tests are not even run.
+  - A **dry run never calls Claude** (it costs money and the re-scan it needs would need written files); the assisted findings say so in their note.
+  - The client is created lazily, at the first request, so nothing is created when no finding needs drafting. `llm_client_factory=None` means `fixers.llm.default_client_factory`, looked up at call time.
+- **D79. Failure handling.** Nothing here may crash or raise into the caller.
+  - A factory that fails (the package is missing, any exception), or a request that shows there are no credentials (`AuthenticationError`, `PermissionDeniedError`, or the SDK's `TypeError` above), marks every remaining assisted finding `LLM unavailable: <reason>` and stops asking, so a missing key costs one attempt. The reason names `pip install 'driftpilot[llm]'` or `ant auth login` / `ANTHROPIC_API_KEY`.
+  - Any other error (rate limit, 5xx after the SDK's own retries, a bad request) is noted for that function only (`LLM request failed: <type>`), and the other functions are still tried.
+  - A refusal is checked before `parsed_output` is read and gives no edit and the note `Claude declined to propose a fix (<category>)`. A cut-off answer (`max_tokens`) and an empty one have their own notes.
+  - These cases leave the finding in `remaining` and roll nothing back: no Claude edit was applied.
+- **D80. Grouping and validation.**
+  - A finding is placed from its usages: the innermost function that contains each usage line. One request goes to each (file, function) with all the findings in it. A finding with a use outside any function, or in a file that changed since the scan, is not sent (`... is outside any function`). A finding counts as fixed only if *every* function it touches was rewritten; functions that serve no fixed finding are left alone.
+  - The replaced range is the whole `def` (decorators stay), extended over a trailing `# comment` on its last line, which is not part of the AST node (otherwise a proposal that keeps the comment, as asked, would duplicate it).
+  - A proposal is rejected, with the reason as the note, unless: the name equals the original and the function it defines has that name; it parses; it contains exactly one top-level function and nothing else; it has no decorators; `def`/`async def` matches; the parameters match by kind and name and by the number of defaults (annotations and default values may differ); and it adds no import. Continuation lines get the original's whitespace before `def` (tabs or spaces), the file's line ending is kept (CRLF stays CRLF), and the whole file must still parse (`apply_edits`).
+  - The prompt holds, per finding, the change (kind, endpoint, paths, old and new as JSON, rename confidence, `details`, the suggestion sketch), the observed contract's paths and types, the function source, and the rules (same name and parameters, minimal change, no imports, only the function, explain in `explanation`). It is passed through `report.redact` with every configured credential; so are Claude's explanation, the patch and all notes.
+- **D81. A gap in S1 was closed.** `FixOutcome.patch` returned the unredacted diff (only the file was redacted), so a caller that printed it could leak a credential written in the code. It is redacted now, in memory too.
+- **D82. Two phase 7 tests were replaced, as D65 said they would be.** `test_run_fix_refuses_llm_until_phase_9` and `test_fix_llm_flag_is_refused_by_the_cli` asserted the placeholder behavior (`use_llm=True` raises; `fix --llm` exits 2) that this phase exists to replace. Rule 4 forbids changing earlier tests, so the change is recorded here: they are now `test_run_fix_with_llm_and_nothing_to_draft_asks_for_no_client` and `test_fix_llm_flag_is_accepted_by_the_cli`, and the new behavior is covered in `tests/test_llm.py`. No other earlier test changed.
+- **D83. Live check of §5.4.** Against a live server, with the demo's own pytest as the verify command and only the Claude call faked: v2 `fix`, `accept`, v3 `check`, then `fix --llm`. The auth move and Claude's paging loop were applied after one request, the consumer tests went from failing to passing, and the next `check` was clean.
+
+Phase 10 implementation notes (2026-12-16). These are additions within the spec; nothing specified was renamed or removed. Pending user review.
+
+- **D84. How the e2e tests are organised.** The stages of section 5.4 depend on each other (v2 `fix` needs v2 `check`, and so on), so a module-scoped fixture runs the whole flow once against one uvicorn server (a free port, `/healthz` wait of up to 15 s, stopped in the finalizer) and records every step's exit code and output. `test_full_flow_v1_v2_v3`, `test_demo_sources_untouched` and `test_no_artifact_contains_secret` assert on that record, so the flow runs once, not three times. `test_run_demo_script` and `test_workflow_example_valid` stand alone. Rule 3 asks to watch the tests fail first: the three flow tests passed on their first run, because phases 0-9 already implement everything they check; only the `run_demo.py` and workflow tests failed until the deliverables existed.
+- **D85. `run_demo.py` details the spec leaves open.**
+  - It runs 20 checks (exit codes, the BREAKING/SAFE counts, the fix plans of each finding, the edited text of `billing.py`, the byte-identical rollback, the pagination suggestion), prints each command with its output and exit code, and ends with a checklist. It exits 0 only if every check passed, 1 otherwise (an unexpected exception is reported as a failed check).
+  - The default `--port` is a free port. `demo/.work/` is deleted at the end unless `--keep`; the server is stopped in `finally`.
+  - Child processes write in the encoding of the script's own stdout (`PYTHONIOENCODING`), so on a legacy Windows code page the CLI's ASCII fallback (D36) applies, instead of `?` for every box character.
+  - `--llm` runs `fix --llm` after the v3 rollback. If the output says `LLM unavailable` the step is shown as skipped; otherwise it must exit 0 with the consumer tests passing, and then counts as a check.
+- **D86. The workflow example.** Beyond the spec: after a `fix` that kept a patch it runs `driftpilot accept`, so the pull request also carries the new baseline; it gives `check`'s exit code to later steps (`set +e`) instead of failing at once, so exit 2 (a tool error) and exit 1 with a failed or empty fix both upload `.driftpilot/reports/` as an artifact and fail the job; it uses `pip install driftpilot` and a repository secret for the sandbox key.
+- **D87. README pass.**
+  - The example `check` output is now real output (light box borders, `.driftpilot/reports/drift-report.md`), where it showed heavy borders and a mixed-slash path.
+  - The Status banner says what has and has not been exercised for real (Python 3.10, the live Anthropic API).
+  - The Demo section documents the `run_demo.py` flags and the CI section describes the real workflow.
+  - Checked mechanically: both YAML blocks load through `load_config` (the config reference with `<api-name>` replaced), and every flag in the CLI reference exists in `--help`.

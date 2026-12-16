@@ -220,14 +220,44 @@ def scan(cfg: DriftConfig) -> UsageIndex:
     index = UsageIndex()
     files, first_party, problems = _python_files(cfg)
     index.warnings.extend(problems)
+    handlers = _webhook_handlers(cfg)
+    scanned: set[Path] = set()
     for file in files:
         try:
             data = file.read_bytes()
         except OSError as exc:
             index.warnings.append(f"{file}: cannot read ({exc.strerror or exc})")
             continue
-        index.extend(scan_source(data, file, refs, auth_keys, first_party_modules=first_party))
+        scanned.add(file)
+        seeds = [seed for handler_file, seed, _ in handlers if handler_file == file]
+        index.extend(
+            scan_source(
+                data, file, refs, auth_keys, first_party_modules=first_party, seeds=seeds
+            )
+        )
+    for handler_file, _, text in handlers:
+        if handler_file not in scanned:
+            index.warnings.append(
+                f"webhook handler {text}: that file is not scanned "
+                "(it must be under the code paths)"
+            )
     return index
+
+
+def _webhook_handlers(cfg: DriftConfig) -> list[tuple[Path, tuple[str, str, str, str], str]]:
+    """(file, seed, the handler as written) for each webhook endpoint that names a handler.
+
+    The seed binds the handler's first parameter to the whole payload of that webhook.
+    """
+    handlers = []
+    for api_name, api in cfg.apis.items():
+        for ep in api.endpoints:
+            if ep.kind != "webhook" or not ep.handler:
+                continue
+            relative, _, function = ep.handler.rpartition(":")
+            file = (cfg.config_dir / relative).resolve()
+            handlers.append((file, (function, api_name, ep.id, ROOT), ep.handler))
+    return handlers
 
 
 def scan_source(
@@ -242,8 +272,9 @@ def scan_source(
     """Scan one file's bytes. A file that cannot be parsed yields only a warning.
 
     ``first_party_modules`` are the top-level module names of the scanned project: a response
-    passed to something imported from one of them becomes an unresolved read. ``seeds`` (webhook
-    handlers) are accepted so the signature is final, and used by the phase that builds them.
+    passed to something imported from one of them becomes an unresolved read. Each seed is
+    ``(function, api, endpoint_id, path)``: the first parameter of that top-level function holds
+    the JSON value at ``path`` of the endpoint's response (a webhook handler's payload).
     """
     index = UsageIndex()
     file = Path(file)
@@ -257,7 +288,14 @@ def scan_source(
     if tree is not None:
         try:
             _FileScanner(
-                source, file, tree, endpoints, auth_keys, index, frozenset(first_party_modules)
+                source,
+                file,
+                tree,
+                endpoints,
+                auth_keys,
+                index,
+                frozenset(first_party_modules),
+                tuple(seeds),
             ).run()
         except RecursionError:
             problem = "too deeply nested to scan"
@@ -418,8 +456,10 @@ class _FileScanner:
         auth_keys: dict[str, set[str]],
         index: UsageIndex,
         first_party: frozenset[str] = frozenset(),
+        seeds: tuple[tuple[str, str, str, str], ...] = (),
     ) -> None:
         self.source = source
+        self.seeds = seeds
         self.first_party = first_party
         self.file = file
         self.tree = tree
@@ -452,6 +492,7 @@ class _FileScanner:
             self._match_calls(scope)
         for scope in self.scopes:
             self._collect_bindings(scope)
+        self._seed_parameters()
         self._solve_all()
         for scope in self.scopes:
             self.current = scope
@@ -459,6 +500,19 @@ class _FileScanner:
         self._emit_auth_sites()
         self._emit_pagination_sites()
         self._sort()
+
+    def _seed_parameters(self) -> None:
+        """Bind a handler's first parameter to the payload its caller will pass (a webhook)."""
+        for function, api, endpoint_id, path in self.seeds:
+            target = self.functions.get(function)
+            if target is None or not target.positional:
+                self.index.warnings.append(
+                    f"{self.file}: webhook handler {function!r} is not a top-level function "
+                    "with a parameter for the payload"
+                )
+                continue
+            payload = _Val("tracked", api, endpoint_id, path)
+            target.env.setdefault(target.positional[0], set()).add(payload)
 
     def _sort(self) -> None:
         idx = self.index
@@ -1039,6 +1093,13 @@ class _FileScanner:
                 for v in self._eval(args[0], scope)
                 if v.kind == "raw"
             )
+        if attr == "pop" and not args:  # rows.pop(): the last element of a JSON array or a list
+            elements = frozenset(
+                _Val("tracked", v.api, v.endpoint_id, child_item(v.path))  # type: ignore[arg-type]
+                for v in base
+                if v.kind == "tracked"
+            )
+            return elements | self._child([v for v in base if v.kind in ("list", "map")], None)
         if attr in ("get", "pop", "setdefault"):
             return self._child(base, _constant_key(args[0]) if args else None)
         if attr == "copy" and not args:
@@ -1223,8 +1284,12 @@ class _FileScanner:
                 if node.args or func.attr == "pop":
                     self._add_read(node, val, val.path, "get", None, None, function_span)
             elif val.kind == "tracked":
+                if first is None and func.attr == "pop":  # rows.pop(): one element of the array
+                    path = child_item(val.path)  # type: ignore[arg-type]
+                    self._add_read(node, val, path, "get", None, None, function_span)
+                    continue
                 if first is None and func.attr != "get":
-                    continue  # list.pop() on a JSON array: no key to read
+                    continue  # setdefault() without a key is not valid Python
                 key = _constant_key(first) if first is not None else None
                 if key is None:
                     self._unresolved(node, val, "get", "dynamic_key", function_span)
@@ -1528,6 +1593,11 @@ def _header_exprs(node: ast.AST) -> list[ast.AST]:
         out.extend(node.args.defaults)  # type: ignore[attr-defined]
         out.extend(d for d in node.args.kw_defaults if d is not None)  # type: ignore[attr-defined]
     return out
+
+
+def line_starts(source: bytes) -> list[int]:
+    """Byte offset where each line of ``source`` starts (see ``_line_starts``)."""
+    return _line_starts(source)
 
 
 def _line_starts(source: bytes) -> list[int]:

@@ -1,0 +1,101 @@
+# Example: a daily API drift check that opens a pull request when it can fix what it finds.
+#
+# Copy this to .github/workflows/api-drift.yml in the repository that CALLS the API, then adapt:
+#   - the install step (your project's own dependencies must be installed so that
+#     `verify.test_command` in driftpilot.yaml can run your tests),
+#   - PAYFLOW_BASE_URL, and the name of the secret that holds your SANDBOX key.
+# Use a sandbox or test-mode key: DriftPilot only sends GET and HEAD requests, but it still
+# sends the key. It is never written to the report, the patch or the logs.
+#
+# What it does:
+#   1. `driftpilot check --fail-on breaking`: exit 0 = nothing breaks us, 1 = BREAKING findings,
+#      2 = a tool or config error (the job fails; nothing else runs).
+#   2. On exit 1 it runs `driftpilot fix`. Fixes are all-or-nothing and only kept if your tests pass.
+#   3. If fix changed files, it commits them (plus the new baseline), pushes a branch and opens a
+#      pull request whose body is the drift report. If fix could not repair everything (for
+#      example a pagination change), it leaves the report as a build artifact and fails the job
+#      so that a person looks at it.
+name: API drift check
+
+on:
+  schedule:
+    - cron: "17 6 * * *"   # every day at 06:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: api-drift
+  cancel-in-progress: false
+
+jobs:
+  drift:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      PAYFLOW_BASE_URL: https://sandbox.payflow.example
+      PAYFLOW_API_KEY: ${{ secrets.PAYFLOW_SANDBOX_KEY }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install driftpilot
+          # Your own dependencies, so the verify command can run your tests:
+          # python -m pip install -r requirements.txt
+
+      - name: Check for API drift
+        id: check
+        run: |
+          set +e
+          driftpilot check --fail-on breaking
+          echo "code=$?" >> "$GITHUB_OUTPUT"
+
+      - name: Fix, commit and open a pull request
+        if: steps.check.outputs.code == '1'
+        id: fix
+        run: |
+          set +e
+          driftpilot fix
+          fix_code=$?
+          set -e
+          echo "code=$fix_code" >> "$GITHUB_OUTPUT"
+          if [ "$fix_code" -ne 0 ] || [ -z "$(git status --porcelain)" ]; then
+            exit 0   # nothing safe to propose; the report is uploaded below
+          fi
+          # Our code now handles the new behaviour, so adopt it as the baseline in the same PR.
+          driftpilot accept
+          branch="driftpilot/fix-${GITHUB_RUN_ID}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$branch"
+          git add -A
+          git commit -m "Adapt to API drift found by DriftPilot"
+          git push origin "$branch"
+          gh pr create \
+            --title "Adapt to API drift" \
+            --body-file .driftpilot/reports/drift-report.md \
+            --base "${GITHUB_REF_NAME}" \
+            --head "$branch"
+
+      - name: Upload the drift report
+        if: always() && steps.check.outputs.code != '0'
+        uses: actions/upload-artifact@v4
+        with:
+          name: driftpilot-reports
+          path: .driftpilot/reports/
+          if-no-files-found: ignore
+
+      - name: Fail when a person has to step in
+        if: steps.check.outputs.code == '2' || (steps.check.outputs.code == '1' && steps.fix.outputs.code != '0')
+        run: |
+          echo "DriftPilot found drift it could not fix safely (or failed). See the uploaded report."
+          exit 1
