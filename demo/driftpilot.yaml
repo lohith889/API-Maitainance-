@@ -1,0 +1,21 @@
+version: 1
+apis:
+  payflow:
+    base_url: ${PAYFLOW_BASE_URL:-http://127.0.0.1:8765}
+    auth:
+      value: ${PAYFLOW_API_KEY:-demo-key}
+      placement: query
+      name: api_key
+    endpoints:
+      - id: list_invoices
+        method: GET
+        path: /invoices
+        params: {page: 1, limit: 2}
+probe:
+  max_pages: 3
+  delay_s: 0
+code:
+  paths: [consumer]
+  exclude: ["consumer/test_*.py"]
+verify:
+  test_command: "{python} -m pytest -q consumer"

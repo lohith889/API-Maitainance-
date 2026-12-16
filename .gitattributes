@@ -1,0 +1,2 @@
+# Store files byte for byte: the demo files, edits and tests depend on exact bytes (LF vs CRLF).
+* -text
