@@ -53,6 +53,9 @@ class LLMResult:
     edits: list[Edit] = field(default_factory=list)
     fixed: list[str] = field(default_factory=list)  # findings every one of whose functions changed
     notes: dict[str, str] = field(default_factory=dict)  # finding id -> why not / what Claude said
+    # "file::function" -> the replacement source the model proposed and the checks accepted. A
+    # retry shows it back to the model next to the reason it was rolled back.
+    drafts: dict[str, str] = field(default_factory=dict)
 
 
 def default_client_factory() -> Any:
@@ -69,6 +72,20 @@ def default_client_factory() -> Any:
     return anthropic.Anthropic()
 
 
+def factory_for(cfg: DriftConfig) -> Callable[[], Any]:
+    """The client factory for ``llm.provider`` (Claude's is looked up at call time)."""
+    if cfg.llm.provider == "groq":
+        from driftpilot.fixers import groq
+
+        return groq.groq_client_factory
+    return default_client_factory
+
+
+def who(cfg: DriftConfig) -> str:
+    """What notes call the model: "Claude", or the Groq model's own name."""
+    return "Claude" if cfg.llm.provider == "anthropic" else cfg.llm.model
+
+
 # --------------------------------------------------------------------------- entry point
 
 
@@ -77,8 +94,16 @@ def fix_assisted(
     usage: UsageIndex,
     cfg: DriftConfig,
     client_factory: Callable[[], Any],
+    *,
+    feedback: str | None = None,
+    previous: dict[str, str] | None = None,
 ) -> LLMResult:
-    """Ask Claude for a replacement of each function that holds one of the ``findings``."""
+    """Ask the model for a replacement of each function that holds one of the ``findings``.
+
+    ``feedback`` is what went wrong with an earlier attempt (a rolled-back edit, the failing
+    tests' output, a rejected proposal); it is added to every request. ``previous`` holds that
+    attempt's drafts (``LLMResult.drafts``): each function's request shows the draft that failed.
+    """
     result = LLMResult()
     groups, problems = _group(findings, usage, cfg)
     for finding_id, problem in problems.items():
@@ -99,7 +124,8 @@ def fix_assisted(
             unavailable = _why_unavailable(exc)
             _note_all(result, group, f"LLM unavailable: {unavailable}")
             continue
-        outcome = _ask(client, group, cfg, observed)
+        earlier = (previous or {}).get(_draft_key(group, cfg))
+        outcome = _ask(client, group, cfg, observed, feedback, earlier)
         if isinstance(outcome, _Unavailable):
             unavailable = outcome.reason
             _note_all(result, group, f"LLM unavailable: {unavailable}")
@@ -107,6 +133,7 @@ def fix_assisted(
             _note_all(result, group, outcome)
         else:
             proposals[key] = outcome
+            result.drafts[_draft_key(group, cfg)] = outcome.source
 
     # A finding counts as fixed only if every function it touches was rewritten.
     needed: dict[str, set[tuple]] = {}
@@ -120,7 +147,7 @@ def fix_assisted(
         if keys <= proposals.keys():
             result.fixed.append(finding.id)
             explanations = "; ".join(sorted({proposals[k].explanation for k in keys}))
-            result.notes[finding.id] = f"fixed by Claude: {explanations}"
+            result.notes[finding.id] = f"fixed by {who(cfg)}: {explanations}"
         else:
             result.notes.setdefault(
                 finding.id, "not fixed: Claude's proposal for a function was rejected"
@@ -154,6 +181,11 @@ class _Group:
 class _Accepted:
     edit: Edit
     explanation: str
+    source: str = ""  # the replacement text, as it goes into the file
+
+
+def _draft_key(group: _Group, cfg: DriftConfig) -> str:
+    return f"{relative_path(group.file, cfg.config_dir)}::{group.name}"
 
 
 @dataclass
@@ -265,10 +297,16 @@ def _note_all(result: LLMResult, group: _Group, note: str) -> None:
 
 
 def _ask(
-    client: Any, group: _Group, cfg: DriftConfig, store: ContractStore
+    client: Any,
+    group: _Group,
+    cfg: DriftConfig,
+    store: ContractStore,
+    feedback: str | None = None,
+    previous_source: str | None = None,
 ) -> _Accepted | _Unavailable | str:
     """One request. Returns an accepted proposal, or a note saying why there is none."""
-    prompt = report.redact(_prompt(group, cfg, store), cfg.secret_values())
+    prompt = _prompt(group, cfg, store, feedback, previous_source)
+    prompt = report.redact(prompt, cfg.secret_values())
     try:
         response = client.beta.messages.parse(
             model=cfg.llm.model,
@@ -288,21 +326,25 @@ def _ask(
     if getattr(response, "stop_reason", None) == "refusal":  # before reading parsed_output
         details = getattr(response, "stop_details", None)
         category = getattr(details, "category", None)
-        return "Claude declined to propose a fix" + (f" ({category})" if category else "")
+        return f"{who(cfg)} declined to propose a fix" + (f" ({category})" if category else "")
     proposal = getattr(response, "parsed_output", None)
     if proposal is None:
         if getattr(response, "stop_reason", None) == "max_tokens":
-            return "Claude's answer was cut off (max_tokens); raise llm.max_tokens"
-        return "Claude returned no proposal"
+            return f"{who(cfg)}'s answer was cut off (max_tokens); raise llm.max_tokens"
+        return f"{who(cfg)} returned no proposal"
     if not isinstance(proposal, FixProposal):
-        return "Claude returned an answer in an unexpected shape"
+        return f"{who(cfg)} returned an answer in an unexpected shape"
 
     replacement, problem = _validate(proposal, group)
     if replacement is None:
         return f"proposal rejected: {problem}"
     explanation = " ".join(proposal.explanation.split())[:MAX_EXPLANATION]
     edit = Edit(group.file, group.start, group.end, replacement)
-    return _Accepted(edit, report.redact(explanation, cfg.secret_values()) or "no explanation")
+    return _Accepted(
+        edit,
+        report.redact(explanation, cfg.secret_values()) or "no explanation",
+        replacement.decode("utf-8", "replace"),
+    )
 
 
 def _unavailable_reason(exc: BaseException) -> str | None:
@@ -311,6 +353,8 @@ def _unavailable_reason(exc: BaseException) -> str | None:
     message = str(exc).lower()
     if isinstance(exc, LLMUnavailable):
         return str(exc)
+    if type(exc).__module__.endswith("fixers.groq") and name == "AuthenticationError":
+        return str(exc)  # already says what to check
     if name in ("AuthenticationError", "PermissionDeniedError") or (
         isinstance(exc, TypeError) and "authentication" in message
     ):
@@ -330,7 +374,13 @@ def _why_unavailable(exc: BaseException) -> str:
 # --------------------------------------------------------------------------- the prompt
 
 
-def _prompt(group: _Group, cfg: DriftConfig, store: ContractStore) -> str:
+def _prompt(
+    group: _Group,
+    cfg: DriftConfig,
+    store: ContractStore,
+    feedback: str | None = None,
+    previous_source: str | None = None,
+) -> str:
     where = (
         f"{relative_path(group.file, cfg.config_dir)}, lines {group.first_line}-{group.last_line}"
     )
@@ -353,6 +403,25 @@ def _prompt(group: _Group, cfg: DriftConfig, store: ContractStore) -> str:
         "```python",
         textwrap.dedent(function).rstrip(),
         "```",
+    ]
+    if feedback:
+        lines += [
+            "",
+            "## Your previous attempt did not work",
+            "Everything was rolled back, so the function above is the original. What went wrong:",
+            "```",
+            feedback.strip(),
+            "```",
+        ]
+        if previous_source:
+            lines += [
+                "This is the version of this function you proposed, which caused it:",
+                "```python",
+                previous_source.strip("\n"),
+                "```",
+            ]
+        lines.append("Read the failure carefully, find its cause, and do not repeat the mistake.")
+    lines += [
         "",
         "## Rules",
         "- Return the complete replacement function with the same name and the same parameters"

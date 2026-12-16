@@ -247,6 +247,12 @@ def write_json(
     _write_json(path, document, secrets)
 
 
+def write_document(path: Path, document: dict[str, Any], *, secrets: set[str]) -> Path:
+    """Write any JSON document the way the reports are written: redacted, sorted, UTF-8."""
+    _write_json(path, document, secrets)
+    return path
+
+
 def usage_document(index: UsageIndex, root: Path) -> dict[str, Any]:
     """The scan as plain data: where things are, never byte spans."""
 

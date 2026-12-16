@@ -1,0 +1,24 @@
+version: 1
+apis:
+  parcelhub:
+    base_url: ${PARCELHUB_BASE_URL:-http://127.0.0.1:8766}
+    auth:
+      value: ${PARCELHUB_API_KEY:-ph-demo-key}
+      placement: header
+      name: X-API-Key
+    endpoints:
+      - id: list_shipments
+        method: GET
+        path: /shipments
+        params: {page: 1, limit: 2}
+probe:
+  max_pages: 3
+  delay_s: 0
+code:
+  paths: [shipdesk]
+  exclude: ["shipdesk/test_*.py"]
+verify:
+  test_command: "{python} -m pytest -q shipdesk"
+llm:
+  provider: groq
+  attempts: 3

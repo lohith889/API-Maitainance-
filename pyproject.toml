@@ -46,7 +46,12 @@ filterwarnings = [
 line-length = 100
 target-version = "py310"
 src = ["src", "."]
-extend-exclude = ["demo/.work"]
+extend-exclude = ["demo/.work", "demo/agentic/.work"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B"]
+
+[tool.ruff.lint.per-file-ignores]
+# Embedded CSS / HTML template lines in the showcase generator.
+"demo/make_showcase.py" = ["E501"]
+"demo/live_demo.py" = ["E501"]

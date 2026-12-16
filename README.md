@@ -144,6 +144,16 @@ Use a **sandbox or test-mode key** for probing, never a production key with writ
 
 ## Demo
 
+**Try it yourself, in a browser:**
+
+```bash
+python demo/live_demo.py        # opens http://127.0.0.1:8800/
+```
+
+One local page with three parts: buttons to switch the fake API between v1, v2 and v3, the billing app's source (the lines DriftPilot patches light up), and buttons that run the real commands (`Run the app`, `driftpilot check`, `fix --dry-run`, `fix`, `accept`) and show their output. `Start over` resets everything. It works on a scratch copy in `demo/.live/` (deleted when you stop it with Ctrl+C), listens on `127.0.0.1` only, and never touches your checkout. Options: `--port N` (a free port is used if it is busy), `--no-browser`, `--workdir PATH`.
+
+**Or watch a scripted run, or a recorded one:** `python demo/run_demo.py` walks through the same story in the terminal (below), and `python demo/make_showcase.py` writes `demo/showcase.html`, a single page built from a real run that you can open or share.
+
 The repository ships a fake payments API, "PayFlow", that can switch between three versions, plus a small billing app that uses it.
 
 ```bash
@@ -174,6 +184,33 @@ python -m uvicorn demo.provider.app:app --port 8765          # the key is $PAYFL
 driftpilot snapshot -c demo/driftpilot.yaml                  # writes demo/.driftpilot/
 curl -X POST localhost:8765/__admin/version -H "Content-Type: application/json" -d '{"version": "v3"}'
 ```
+
+### The agent-driven demo: a model fixes the code
+
+The PayFlow demo above is mostly mechanical: a rename and a cast. This second demo is one where
+no rule-based patch can work, so a model has to read the code, understand the change and rewrite it.
+It lives in `demo/agentic/` and has its own fake API and its own app:
+
+- **ParcelHub** (`demo/agentic/parcelhub/app.py`), a fake shipping API. v1 -> v2 renames `status` to
+  `state`, replaces `weight_kg` with `weight: {"value": 1200, "unit": "g"}` (**grams**, so a naive
+  rename gives totals that are 1000 times too big) and flattens `destination` into
+  `destination_city` / `destination_country`. v2 -> v3 moves auth from `X-API-Key` to
+  `Authorization: Bearer` and paging from `page` to `cursor`.
+- **ShipDesk** (`demo/agentic/shipdesk/`), a small dispatch-board app that calls it, with its own tests.
+
+```bash
+# PowerShell:  $env:GROQ_API_KEY = "gsk_..."          bash:  export GROQ_API_KEY=gsk_...
+python demo/agentic/run_agentic_demo.py
+```
+
+It copies ShipDesk into a scratch git repository (`demo/agentic/.work/`, removed afterwards unless
+`--keep`), starts ParcelHub, and for v2 and then v3: shows the app's tests failing, runs `check`,
+runs **`fix --llm-only`** (the model rewrites the code; a failing test sends its output back for a
+retry), shows the tests passing, runs `pr` (a branch, a commit and a pull request description), and
+`accept`. Unlike every test, **it calls a real model**, so it needs a Groq key (console.groq.com) and
+network access to `api.groq.com`; results can vary from run to run, and a fix that never passes is
+rolled back (the demo then says so and stops). Flags: `--port N`, `--keep`, `--model ID`,
+`--attempts N`.
 
 ## Configuration reference
 
@@ -225,9 +262,16 @@ verify:
   timeout_s: 600
 
 llm:
-  model: claude-opus-5-5
+  provider: anthropic           # anthropic | groq
+  model: claude-opus-5-5        # for groq the default is openai/gpt-oss-120b
   max_tokens: 16000
+  attempts: 1                   # 1-5: with fix --llm, tries again after a rollback (see below)
 ```
+
+With `provider: groq` the key comes from the environment variable `GROQ_API_KEY` (never from this
+file); `GROQ_BASE_URL` moves the endpoint. `attempts` above 1 lets `fix --llm` retry after a rollback:
+each retry starts from the original files and tells the model why the last try failed (the tests'
+output, or which finding the re-scan still saw and where) and shows it the code it wrote.
 
 `code.paths` entries are files or directories, relative to the config file; every `*.py` below them is scanned. Directories named `__pycache__`, `.git`, `.venv`, `venv`, `node_modules` or `.tox`, and any directory holding a `pyvenv.cfg` (a virtualenv), are skipped. `code.exclude` globs are matched against each file's path relative to the config file, written with `/`; `*` also matches `/`, so `src/**/test_*.py` and `src/*/test_*.py` behave alike. Source files must be UTF-8 (a different `# coding:` is skipped with a warning), because fixes edit exact bytes.
 
@@ -238,7 +282,8 @@ llm:
 | `driftpilot snapshot [--api A] [--endpoint E] [--force]` | Probe and write baseline contracts (webhooks: from their sample files). Refuses to overwrite without `--force`. An endpoint whose probe fails is reported and gets no baseline. If the configured auth is rejected but an alternative works, it says so. Also writes `.driftpilot/.gitignore`. | 0 ok · 1 some endpoints failed · 2 tool/config error |
 | `driftpilot scan [--json]` | Usage scan only. No network access. Prints a per-endpoint table (call sites, reads, unresolved reads, auth sites, paging loops) and writes `.driftpilot/usage.json`: where each endpoint is called and which fields are read, with file, line, path, access, context, reason and (for an unresolved read) the path of the value it lost, but no byte offsets. With `--json` the document is also printed to stdout and the table moves to stderr. | 0 · 2 |
 | `driftpilot check [--fail-on breaking\|risky\|never] [--offline] [--events PATH]` | Probe (saving `.driftpilot/observed/`), diff against the baselines, scan your code, classify, and write `.driftpilot/reports/drift-report.md` and `.json`. Warns about endpoints with no baseline. `--offline` reuses the last observed contracts instead of probing. `--events PATH` also merges the drift the runtime watcher saw in real traffic (see below); a missing file is a warning, not an error. An endpoint that can't be probed is a RISKY `endpoint_unreachable` finding. | 0 nothing at/above threshold · 1 findings at/above threshold · 2 tool/config error |
-| `driftpilot fix [--dry-run] [--llm] [--no-verify]` | Needs a prior `check`. Applies the `auto` fixes (rename a key, cast a changed type, move auth), re-scans to confirm each finding is now SAFE, runs `verify.test_command`, and **rolls back every file** if any step fails. Findings with no automatic fix stay, with a suggestion. `--dry-run` only writes the patch (and never calls Claude). Writes `.driftpilot/reports/fix.patch` (kept for review even after a rollback; a credential written in your code is shown as `***`). **`--llm`** then asks Claude to rewrite, one function at a time, the code that holds a finding no mechanical fixer could handle (a paging loop, an uncertain rename, a removed field). It needs `pip install 'driftpilot[llm]'` and credentials (`ant auth login`, or `ANTHROPIC_API_KEY`); without them those findings just stay, with the note `LLM unavailable: ...`. Claude's rewrite goes through the same gates as every other fix: a fresh scan must show the finding resolved and your tests must pass, or all files, the mechanical fixes included, are rolled back. | 0 everything fixed and verified, or nothing to fix · 1 findings remain or rolled back · 2 tool/config error (including a missing `check`) |
+| `driftpilot fix [--dry-run] [--llm] [--llm-only] [--no-verify]` | Needs a prior `check`. Applies the `auto` fixes (rename a key, cast a changed type, move auth), re-scans to confirm each finding is now SAFE, runs `verify.test_command`, and **rolls back every file** if any step fails. Findings with no automatic fix stay, with a suggestion. `--dry-run` only writes the patch (and never calls Claude). Writes `.driftpilot/reports/fix.patch` (kept for review even after a rollback; a credential written in your code is shown as `***`). **`--llm`** then asks Claude to rewrite, one function at a time, the code that holds a finding no mechanical fixer could handle (a paging loop, an uncertain rename, a removed field). It needs `pip install 'driftpilot[llm]'` and credentials (`ant auth login`, or `ANTHROPIC_API_KEY`); without them those findings just stay, with the note `LLM unavailable: ...`. Claude's rewrite goes through the same gates as every other fix: a fresh scan must show the finding resolved and your tests must pass, or all files, the mechanical fixes included, are rolled back. **`--llm-only`** skips the rule-based fixers altogether: the model fixes every finding, the auto-fixable ones too (it implies `--llm`). With `llm.provider: groq` the model is the Groq one. With `llm.attempts` above 1 a rolled-back model fix is retried with the failure fed back. After a fix that kept something, `.driftpilot/reports/last-fix.json` records what was kept (for `pr`). | 0 everything fixed and verified, or nothing to fix · 1 findings remain or rolled back · 2 tool/config error (including a missing `check`) |
+| `driftpilot pr [--branch NAME] [--base BRANCH] [--push] [--dry-run]` | After `fix`: creates the branch `driftpilot/<api>-<fingerprint>`, commits **only the Python files the fix changed under `code.paths`** (anything else you have modified stays as it is, and if other changes are staged it stops), and writes the pull request description to `.driftpilot/reports/pr-body.md`: what drifted, how it was checked, how to undo it, and the patch (credentials shown as `***`). Your current branch gets no new commit (you end up on the new branch). `--push` also pushes the branch and opens a **draft** pull request with `gh`; it never force-pushes, approves or merges. `--dry-run` writes the description and changes nothing in git. Needs `git` (and `gh` for `--push`). | 0 · 2 (not a git repository, nothing to commit, branch taken, ...) |
 | `driftpilot accept [--api A] [--endpoint E]` | Observed contract → baseline. The old baseline goes to `history/<UTC time>/`. Refuses (exit 2) to accept a contract whose probe failed, since that would hide real drift. Says so when there is nothing to accept. | 0 · 2 |
 
 All commands take `--config PATH` / `-c PATH` (default `./driftpilot.yaml`), either before or after the command: `driftpilot -c x.yaml check` and `driftpilot check -c x.yaml` are the same. If both are given, the one after the command wins.
@@ -281,7 +326,7 @@ The sandbox key comes from a repository secret and reaches DriftPilot only as th
 - **Secrets stay in the environment.** Auth values are never written to contracts, reports, events, logs or prompts.
 - **Example values are stored as truncated SHA-256 hashes.** Low-entropy values (small numbers, enums) can be guessed from their hashes. For sensitive APIs, set `probe.store_examples: false` (rename detection then relies on names and types).
 - **Fixes are all-or-nothing.** DriftPilot only edits files under `code.paths`, and rolls everything back if parsing, re-scanning or your tests fail.
-- **Claude is opt-in** (`fix --llm`; no client is created without it). It receives only the affected function and a description of the change (paths and types, never values), with secrets redacted, in one request per function. Its answer is used only if it keeps the function's name and parameters, defines nothing else, adds no imports and parses. Credentials: run `ant auth login`, or set `ANTHROPIC_API_KEY`.
+- **The model is opt-in** (`fix --llm` or `--llm-only`; no client is created without it, and a dry run never calls it). It receives only the affected function and a description of the change (paths and types, never values), plus, on a retry, the tests' output and its own previous code, with secrets redacted, in one request per function. Its answer is used only if it keeps the function's name and parameters, defines nothing else, adds no imports and parses. Credentials: for Claude run `ant auth login` or set `ANTHROPIC_API_KEY`; for Groq set `GROQ_API_KEY`. **Your function source and test output do leave your machine** (to Anthropic or Groq, whichever `llm.provider` names): don't use `--llm` on code you may not share.
 
 ## Limitations
 
@@ -310,15 +355,20 @@ src/driftpilot/
   diff.py        # contract diff → changes; collapsing; rename heuristic; pagination folding
   usage.py       # AST scanner: call sites, field reads + context, auth & pagination sites
   classify.py    # change × usage → BREAKING / RISKY / SAFE + fix plan
-  fixers/        # edit.py (byte splices), rename_key, type_coerce, auth_move, pagination (suggest), llm
+  fixers/        # edit.py (byte splices), rename_key, type_coerce, auth_move, pagination (suggest), llm, groq
+  pr.py          # branch + commit + pull request description for a fix
   report.py      # terminal (rich), drift-report.md, drift-report.json
   watch.py       # runtime httpx hook + observe() for webhooks
-  cli.py         # snapshot | scan | check | fix | accept
+  cli.py         # snapshot | scan | check | fix | accept | pr
 demo/
   provider/app.py              # PayFlow fake API (v1/v2/v3) + POST /__admin/version
   consumer/                    # billing app + its own tests
   driftpilot.yaml
   run_demo.py                  # cross-platform walkthrough (works on Windows, macOS, Linux)
+  live_demo.py                 # interactive demo: a local web page you click through
+  make_showcase.py             # writes showcase.html from a real run
+  agentic/                     # the agent-driven demo: parcelhub/ (fake API), shipdesk/ (app),
+                               #   driftpilot.yaml, run_agentic_demo.py (needs GROQ_API_KEY)
 examples/github-workflow.yml
 tests/
 ```

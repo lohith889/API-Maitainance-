@@ -161,9 +161,24 @@ class VerifyConfig(_Model):
     timeout_s: float = Field(default=600, gt=0)
 
 
+DEFAULT_MODEL = "claude-opus-5-5"
+GROQ_DEFAULT_MODEL = "openai/gpt-oss-120b"
+
+
 class LLMConfig(_Model):
-    model: str = "claude-opus-5-5"
+    provider: Literal["anthropic", "groq"] = "anthropic"
+    model: str = DEFAULT_MODEL
     max_tokens: int = Field(default=16000, ge=1)
+    # How many times ``fix --llm`` may try again, feeding the failed test output back to the
+    # model, before everything is rolled back.
+    attempts: int = Field(default=1, ge=1, le=5)
+
+    @model_validator(mode="after")
+    def _provider_default_model(self) -> LLMConfig:
+        """A Groq config that names no model gets Groq's default, not a Claude model id."""
+        if self.provider == "groq" and "model" not in self.model_fields_set:
+            self.model = GROQ_DEFAULT_MODEL
+        return self
 
 
 class DriftConfig(_Model):

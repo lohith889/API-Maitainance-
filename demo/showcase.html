@@ -1,0 +1,278 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DriftPilot demo</title>
+<meta name="claude:search" content="A walkthrough of DriftPilot, a tool that detects third-party API drift and patches the code that breaks. It shows a mock payments API changing across three versions, a billing app that crashes, the findings, and the real patches applied or rolled back. Also called an API drift demo or contract-test case study.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;600&family=IBM+Plex+Sans:wght@400;600&display=swap" rel="stylesheet">
+<style>
+:root{
+  /* palette: slate paper, ink, one teal accent; semantic red / amber / green kept apart */
+  --bg:#f4f6f8; --panel:#ffffff; --ink:#16202b; --muted:#5b6876; --line:#d9e0e7;
+  --accent:#0b7a75; --code-bg:#eef2f5;
+  --ok:#17803d; --ok-bg:#e1f3e8; --warn:#9a6700; --warn-bg:#fbf0d2; --bad:#b42318; --bad-bg:#fde7e4;
+  --add-bg:#e3f4e8; --del-bg:#fde7e4; --hunk:#5b6876;
+  --display:"IBM Plex Sans",system-ui,sans-serif; --mono:"IBM Plex Mono",ui-monospace,Consolas,monospace;
+  /* layout: one reading column; each stage is two cards side by side, then full-width cards */
+  color-scheme:light;
+}
+@media (prefers-color-scheme: dark){:root:not([data-theme="light"]){
+  --bg:#0f161d; --panel:#16202a; --ink:#e6edf3; --muted:#93a1b0; --line:#273543;
+  --accent:#3dc4bb; --code-bg:#0f1820;
+  --ok:#4ade80; --ok-bg:#12301e; --warn:#f0b429; --warn-bg:#352a0c; --bad:#ff7b72; --bad-bg:#3b1816;
+  --add-bg:#12301e; --del-bg:#3b1816; --hunk:#93a1b0; color-scheme:dark;}}
+:root[data-theme="dark"]{
+  --bg:#0f161d; --panel:#16202a; --ink:#e6edf3; --muted:#93a1b0; --line:#273543;
+  --accent:#3dc4bb; --code-bg:#0f1820;
+  --ok:#4ade80; --ok-bg:#12301e; --warn:#f0b429; --warn-bg:#352a0c; --bad:#ff7b72; --bad-bg:#3b1816;
+  --add-bg:#12301e; --del-bg:#3b1816; --hunk:#93a1b0; color-scheme:dark;}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 var(--display)}
+.wrap{max-width:1120px;margin:0 auto;padding:0 20px 64px}
+code,pre{font-family:var(--mono);font-size:13px}
+h1{font-size:clamp(28px,4vw,40px);line-height:1.15;margin:0 0 12px;text-wrap:balance}
+h2{font-size:22px;margin:0;text-wrap:balance}
+h3{font-size:13px;letter-spacing:.06em;text-transform:uppercase;color:var(--muted);margin:0 0 12px}
+.top{padding:44px 0 24px;border-bottom:1px solid var(--line)}
+.top p{max-width:68ch;color:var(--muted);margin:0 0 20px;font-size:17px}
+.flow{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin:0;padding:0;list-style:none}
+.flow a{display:block;text-decoration:none;color:inherit;background:var(--panel);
+  border:1px solid var(--line);border-radius:8px;padding:14px 16px}
+.flow a:hover,.flow a:focus-visible{border-color:var(--accent);outline:none}
+.flow .vtag{margin-right:8px}
+.flow b{display:block;margin-bottom:6px}
+.flow span.line{display:block;font-size:14px;color:var(--muted)}
+.stage{padding-top:40px}
+.stage-head{display:flex;align-items:center;gap:12px;margin-bottom:16px}
+.vtag{font-family:var(--mono);font-size:13px;font-weight:600;background:var(--accent);color:var(--bg);
+  padding:2px 9px;border-radius:5px}
+.pair{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-bottom:16px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:18px;min-width:0}
+.card.wide{margin-bottom:16px}
+.lede{margin:0 0 14px;max-width:72ch;color:var(--muted)}
+.req{display:flex;gap:10px;align-items:center;justify-content:space-between;flex-wrap:wrap;margin:14px 0 6px}
+.req:first-of-type{margin-top:0}
+.req code{overflow-wrap:anywhere;white-space:pre-wrap}
+.after{margin:18px 0 0;padding-top:12px;border-top:1px dashed var(--line);font-size:13px;
+  color:var(--accent);font-weight:600}
+.chip{display:inline-block;font-family:var(--mono);font-size:12px;font-weight:600;padding:2px 8px;
+  border-radius:999px;white-space:nowrap}
+.chip.ok{background:var(--ok-bg);color:var(--ok)}
+.chip.warn{background:var(--warn-bg);color:var(--warn)}
+.chip.bad{background:var(--bad-bg);color:var(--bad)}
+pre{margin:0;background:var(--code-bg);border:1px solid var(--line);border-radius:6px;padding:12px;
+  overflow-x:auto;line-height:1.5;max-width:100%}
+pre.app{color:var(--ink)}
+.scroll{overflow-x:auto}
+table{border-collapse:collapse;width:100%;font-size:14px}
+th{text-align:left;font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:.05em;
+  padding:6px 10px;border-bottom:1px solid var(--line)}
+td{padding:10px;border-bottom:1px solid var(--line);vertical-align:top}
+tr:last-child td{border-bottom:0}
+details{margin-top:14px}
+summary{cursor:pointer;color:var(--accent);font-size:14px;font-weight:600}
+summary:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+.diff{padding:0}
+.dl{display:block;padding:0 12px;white-space:pre}
+.dl.add{background:var(--add-bg)} .dl.del{background:var(--del-bg)}
+.dl.hunk,.dl.file{color:var(--hunk)}
+.muted{color:var(--muted)}
+.foot{margin-top:48px;padding-top:20px;border-top:1px solid var(--line);color:var(--muted);font-size:14px}
+.foot code{background:var(--code-bg);padding:1px 5px;border-radius:4px}
+@media (max-width:760px){.pair,.flow{grid-template-columns:1fr}}
+@media (prefers-reduced-motion:no-preference){.flow a{transition:border-color .15s}}
+</style></head>
+<body><div class="wrap">
+<header class="top">
+ <h1>An API changes underneath your app. DriftPilot finds it and patches it.</h1>
+ <p>A mock payments API, PayFlow, ships three versions. A small billing app keeps calling it
+ unchanged. At each version DriftPilot compares what the API now does with how the app's code
+ reads it, rates every change, and fixes what it can prove safe.</p>
+ 
+<ol class="flow">
+ <li><a href="#v1"><b><span class="vtag">v1</span>Baseline</b>
+  <span class="line">App works. DriftPilot records what the API does today.</span></a></li>
+ <li><a href="#v2"><b><span class="vtag">v2</span>Rename and type change</b>
+  <span class="line">App crashes. 2 breaking, 2 safe. Both breaking changes are fixed
+  and tested automatically.</span></a></li>
+ <li><a href="#v3"><b><span class="vtag">v3</span>Auth and pagination</b>
+  <span class="line">App gets 401. 2 breaking. Pagination needs a rewrite, so the
+  patch is rolled back.</span></a></li>
+</ol>
+</header>
+<article class="stage" id="v1"><header class="stage-head"><span class="vtag">v1</span><h2>Baseline</h2></header><div class="pair"><section class="card"><h3>PayFlow API</h3><div class="req"><code>GET /invoices?page=1&amp;limit=2&amp;api_key=***</code><span class="chip ok">200</span></div><pre class="term json">{
+  &quot;data&quot;: [
+    {
+      &quot;id&quot;: &quot;in_1&quot;,
+      &quot;number&quot;: &quot;1001&quot;,
+      &quot;customer_id&quot;: &quot;cus_A&quot;,
+      &quot;amount&quot;: 1200,
+      &quot;status&quot;: &quot;paid&quot;,
+      &quot;memo&quot;: &quot;Annual plan&quot;
+    },
+    ... 1 more
+  ],
+  &quot;page&quot;: 1,
+  &quot;has_more&quot;: true
+}</pre></section><section class="card"><h3>Billing app</h3><div class="req"><code>python consumer/billing.py</code><span class="chip ok">works</span></div><pre class="term app">{&#x27;cus_A&#x27;: 2500, &#x27;cus_B&#x27;: 2300}
+[&#x27;INV-1001&#x27;, &#x27;INV-1002&#x27;, &#x27;INV-1003&#x27;, &#x27;INV-1004&#x27;, &#x27;INV-1005&#x27;]</pre></section></div><section class="card wide"><h3>DriftPilot records the baseline</h3><div class="req"><code>$ driftpilot snapshot</code><span class="chip ok">exit 0</span></div><pre class="term ">saved  payflow.list_invoices: HTTP 200, 3 page(s), auth query api_key, pagination page (page, $.has_more)
+1 baseline(s) written to .driftpilot\baseline</pre></section></article><article class="stage" id="v2"><header class="stage-head"><span class="vtag">v2</span><h2>Fields renamed, types changed</h2></header><div class="pair"><section class="card"><h3>PayFlow API</h3><div class="req"><code>GET /invoices?page=1&amp;limit=2&amp;api_key=***</code><span class="chip ok">200</span></div><pre class="term json">{
+  &quot;data&quot;: [
+    {
+      &quot;id&quot;: &quot;in_1&quot;,
+      &quot;number&quot;: 1001,
+      &quot;customer_id&quot;: &quot;cus_A&quot;,
+      &quot;amount_due&quot;: 1200,
+      &quot;status&quot;: &quot;paid&quot;,
+      &quot;currency&quot;: &quot;usd&quot;
+    },
+    ... 1 more
+  ],
+  &quot;page&quot;: 1,
+  &quot;has_more&quot;: true
+}</pre></section><section class="card"><h3>Billing app</h3><div class="req"><code>python consumer/billing.py</code><span class="chip bad">crashes</span></div><pre class="term app">KeyError: &#x27;amount&#x27;</pre><div class="after">after DriftPilot fix</div><div class="req"><code>python consumer/billing.py</code><span class="chip ok">works</span></div><pre class="term app">{&#x27;cus_A&#x27;: 2500, &#x27;cus_B&#x27;: 2300}
+[&#x27;INV-1001&#x27;, &#x27;INV-1002&#x27;, &#x27;INV-1003&#x27;, &#x27;INV-1004&#x27;, &#x27;INV-1005&#x27;]</pre></section></div><section class="card wide"><h3>What DriftPilot finds</h3><div class="req"><code>driftpilot check</code><span class="chip bad">2 breaking</span><span class="chip warn">0 risky</span><span class="chip ok">2 safe</span></div><div class="scroll"><table><thead><tr><th>Severity</th><th>Change</th><th>Fix</th><th>Used at</th></tr></thead><tbody><tr><td><span class="chip bad">BREAKING</span></td><td><b>field_renamed</b><br><code>$.data[].amount  →  $.data[].amount_due</code></td><td>auto · rename_key</td><td><code>billing.py:31</code></td></tr><tr><td><span class="chip bad">BREAKING</span></td><td><b>type_changed</b><br><code>$.data[].number</code></td><td>auto · type_coerce</td><td><code>billing.py:36</code></td></tr><tr><td><span class="chip ok">SAFE</span></td><td><b>field_added</b><br><code>$.data[].currency</code></td><td>none</td><td><code>-</code></td></tr><tr><td><span class="chip ok">SAFE</span></td><td><b>field_removed</b><br><code>$.data[].memo</code></td><td>none</td><td><code>-</code></td></tr></tbody></table></div><details><summary>Terminal output</summary><div class="req"><code>$ driftpilot check</code><span class="chip ok">exit 1</span></div><pre class="term ">payflow.list_invoices                                                                              
+┌──────────┬──────────────────────────────┬──────────────────────────────┬────────────────────────┐
+│ Severity │ Change                       │ Fix                          │ Used at                │
+├──────────┼──────────────────────────────┼──────────────────────────────┼────────────────────────┤
+│ BREAKING │ field_renamed                │ auto / rename_key            │ consumer/billing.py:31 │
+│          │ $.data[].amount →            │ Rename the key amount -&gt;     │                        │
+│          │ $.data[].amount_due          │ amount_due at 1 place.       │                        │
+│          │ int → int                    │                              │                        │
+│ BREAKING │ type_changed                 │ auto / type_coerce           │ consumer/billing.py:36 │
+│          │ $.data[].number              │ Field number changed type    │                        │
+│          │ str → int                    │ (str -&gt; int): wrap the reads │                        │
+│          │                              │ that need it in a            │                        │
+│          │                              │ conversion.                  │                        │
+│ SAFE     │ field_added                  │ none                         │                        │
+│          │ $.data[].currency            │ New field; nothing in your   │                        │
+│          │ str                          │ code depends on it.          │                        │
+│ SAFE     │ field_removed                │ none                         │                        │
+│          │ $.data[].memo                │ No code reads this field.    │                        │
+│          │ str                          │                              │                        │
+└──────────┴──────────────────────────────┴──────────────────────────────┴────────────────────────┘
+Summary: 2 breaking, 0 risky, 2 safe
+Report: .driftpilot\reports\drift-report.md</pre></details></section><section class="card wide"><h3>What it changes in the app</h3><p class="lede">Both findings are BREAKING and have an automatic fix. DriftPilot edits only the exact bytes, re-scans, runs the app's own tests, and keeps the patch because they pass.</p><div class="req"><code>$ driftpilot fix</code><span class="chip ok">exit 0</span></div><pre class="term ">fixed payflow.list_invoices field_renamed $.data[].amount -&gt; $.data[].amount_due
+fixed payflow.list_invoices type_changed $.data[].number
+Patch: .driftpilot\reports\fix.patch</pre><pre class="diff"><span class="dl file">--- a/consumer/billing.py</span><span class="dl file">+++ b/consumer/billing.py</span><span class="dl hunk">@@ -28,12 +28,12 @@</span><span class="dl ctx"> def totals_by_customer(invoices: list[dict]) -&gt; dict[str, int]:</span><span class="dl ctx">     totals: dict[str, int] = {}</span><span class="dl ctx">     for inv in invoices:</span><span class="dl del">-        totals[inv[&quot;customer_id&quot;]] = totals.get(inv[&quot;customer_id&quot;], 0) + inv[&quot;amount&quot;]</span><span class="dl add">+        totals[inv[&quot;customer_id&quot;]] = totals.get(inv[&quot;customer_id&quot;], 0) + inv[&quot;amount_due&quot;]</span><span class="dl ctx">     return totals</span><span class="dl ctx"> </span><span class="dl ctx"> </span><span class="dl ctx"> def invoice_labels(invoices: list[dict]) -&gt; list[str]:</span><span class="dl del">-    return [&quot;INV-&quot; + inv[&quot;number&quot;] for inv in invoices]</span><span class="dl add">+    return [&quot;INV-&quot; + str(inv[&quot;number&quot;]) for inv in invoices]</span><span class="dl ctx"> </span><span class="dl ctx"> </span><span class="dl ctx"> def main() -&gt; None:</span></pre><div class="req"><code>$ python -m pytest -q consumer</code><span class="chip ok">exit 0</span></div><pre class="term ">.                                                                                            [100%]
+1 passed in 0.39s</pre><details><summary>Check again, then accept v2 as the new baseline</summary><div class="req"><code>$ driftpilot check</code><span class="chip ok">exit 0</span></div><pre class="term ">payflow.list_invoices                                                                              
+┌──────────┬──────────────────────────────┬──────────────────────────────┬────────────────────────┐
+│ Severity │ Change                       │ Fix                          │ Used at                │
+├──────────┼──────────────────────────────┼──────────────────────────────┼────────────────────────┤
+│ SAFE     │ field_renamed                │ none                         │                        │
+│          │ $.data[].amount →            │ No code reads this field.    │                        │
+│          │ $.data[].amount_due          │                              │                        │
+│          │ int → int                    │                              │                        │
+│ SAFE     │ field_added                  │ none                         │                        │
+│          │ $.data[].currency            │ New field; nothing in your   │                        │
+│          │ str                          │ code depends on it.          │                        │
+│ SAFE     │ field_removed                │ none                         │                        │
+│          │ $.data[].memo                │ No code reads this field.    │                        │
+│          │ str                          │                              │                        │
+│ SAFE     │ type_changed                 │ none                         │ consumer/billing.py:36 │
+│          │ $.data[].number              │ Field number changed type    │                        │
+│          │ str → int                    │ (str -&gt; int); your uses      │                        │
+│          │                              │ cope.                        │                        │
+└──────────┴──────────────────────────────┴──────────────────────────────┴────────────────────────┘
+Summary: 0 breaking, 0 risky, 4 safe
+Report: .driftpilot\reports\drift-report.md</pre><div class="req"><code>$ driftpilot accept</code><span class="chip ok">exit 0</span></div><pre class="term ">archived  .driftpilot\history\20261216T093755Z\payflow\list_invoices.json
+baseline  .driftpilot\baseline\payflow\list_invoices.json
+1 baseline(s) updated; the old ones are in history/</pre></details></section></article><article class="stage" id="v3"><header class="stage-head"><span class="vtag">v3</span><h2>Auth moved, pagination changed</h2></header><div class="pair"><section class="card"><h3>PayFlow API</h3><div class="req"><code>GET /invoices?limit=2
+Authorization: Bearer ***</code><span class="chip ok">200</span></div><pre class="term json">{
+  &quot;data&quot;: [
+    {
+      &quot;id&quot;: &quot;in_1&quot;,
+      &quot;number&quot;: 1001,
+      &quot;customer_id&quot;: &quot;cus_A&quot;,
+      &quot;amount_due&quot;: 1200,
+      &quot;status&quot;: &quot;paid&quot;,
+      &quot;currency&quot;: &quot;usd&quot;
+    },
+    ... 1 more
+  ],
+  &quot;next_cursor&quot;: &quot;c2&quot;
+}</pre><div class="req"><code>GET /invoices?page=1&amp;limit=2&amp;api_key=***   (what the app sends today)</code><span class="chip bad">401</span></div><pre class="term json">{
+  &quot;error&quot;: &quot;api_key query parameter is no longer supported; use the Authorization header&quot;
+}</pre></section><section class="card"><h3>Billing app</h3><div class="req"><code>python consumer/billing.py</code><span class="chip bad">crashes</span></div><pre class="term app">httpx.HTTPStatusError: Client error &#x27;401 Unauthorized&#x27; for url &#x27;http://127.0.0.1:53584/invoices?api_key=***&amp;page=1&amp;limit=2&#x27;</pre></section></div><section class="card wide"><h3>What DriftPilot finds</h3><div class="req"><code>driftpilot check</code><span class="chip bad">2 breaking</span><span class="chip warn">0 risky</span><span class="chip ok">0 safe</span></div><div class="scroll"><table><thead><tr><th>Severity</th><th>Change</th><th>Fix</th><th>Used at</th></tr></thead><tbody><tr><td><span class="chip bad">BREAKING</span></td><td><b>auth_changed</b><br><code>query api_key  →  header Authorization (Bearer)</code></td><td>auto · auth_move</td><td><code>billing.py:18</code></td></tr><tr><td><span class="chip bad">BREAKING</span></td><td><b>pagination_changed</b><br><code>page paging  →  cursor paging</code></td><td>assisted · pagination</td><td><code>billing.py:17</code></td></tr></tbody></table></div><details><summary>Terminal output</summary><div class="req"><code>$ driftpilot check</code><span class="chip ok">exit 1</span></div><pre class="term ">payflow.list_invoices                                                                              
+┌──────────┬──────────────────────────────┬──────────────────────────────┬────────────────────────┐
+│ Severity │ Change                       │ Fix                          │ Used at                │
+├──────────┼──────────────────────────────┼──────────────────────────────┼────────────────────────┤
+│ BREAKING │ auth_changed                 │ auto / auth_move             │ consumer/billing.py:18 │
+│          │ query api_key → header       │ Auth moved query api_key -&gt;  │                        │
+│          │ Authorization (Bearer)       │ header Authorization: move   │                        │
+│          │                              │ the credential in 1 call.    │                        │
+│ BREAKING │ pagination_changed           │ assisted / pagination        │ consumer/billing.py:17 │
+│          │ page (request page, response │ Pagination moved page -&gt;     │                        │
+│          │ $.has_more) → cursor         │ cursor: rewrite the paging   │                        │
+│          │ (request cursor, response    │ loop.                        │                        │
+│          │ $.next_cursor)               │                              │                        │
+└──────────┴──────────────────────────────┴──────────────────────────────┴────────────────────────┘
+Summary: 2 breaking, 0 risky, 0 safe
+Report: .driftpilot\reports\drift-report.md</pre></details></section><section class="card wide"><h3>Auth is fixable. Pagination is not, so nothing is kept.</h3><p class="lede">DriftPilot tries the auth move, runs the app's tests, sees them fail on the paging loop, and restores every file byte for byte. The attempted patch is kept for review.</p><pre class="diff"><span class="dl file">--- a/consumer/billing.py</span><span class="dl file">+++ b/consumer/billing.py</span><span class="dl hunk">@@ -15,7 +15,7 @@</span><span class="dl ctx">     invoices = []</span><span class="dl ctx">     page = 1</span><span class="dl ctx">     while True:</span><span class="dl del">-        resp = client.get(&quot;/invoices&quot;, params={&quot;api_key&quot;: API_KEY, &quot;page&quot;: page, &quot;limit&quot;: 2})</span><span class="dl add">+        resp = client.get(&quot;/invoices&quot;, params={&quot;page&quot;: page, &quot;limit&quot;: 2}, headers={&quot;Authorization&quot;: f&quot;Bearer {API_KEY}&quot;})</span><span class="dl ctx">         resp.raise_for_status()</span><span class="dl ctx">         body = resp.json()</span><span class="dl ctx">         invoices.extend(body[&quot;data&quot;])</span></pre><div class="req"><code>$ driftpilot fix</code><span class="chip bad">exit 1</span></div><pre class="term ">remains payflow.list_invoices auth_changed: rolled back: the verify command failed (exit 1)
+    consumer/billing.py:18: move &#x27;api_key&#x27; from params to headers as &quot;Authorization&quot;: f&quot;Bearer {API_KEY}&quot;
+remains payflow.list_invoices pagination_changed: needs a person: see the suggestion (or run fix --llm for a draft)
+    payflow.list_invoices now pages by cursor (request parameter &#x27;cursor&#x27;, response field &#x27;$.next_cursor&#x27;); it used to page by page (request parameter &#x27;page&#x27;, response field &#x27;$.has_more&#x27;).
+    Your loop at consumer/billing.py:17 sends &#x27;page&#x27; and reads &#x27;$.has_more&#x27;.
+    
+    A loop for the new scheme:
+    
+    cursor = None
+    while True:
+        params = dict(base_params)
+        if cursor:
+            params[&quot;cursor&quot;] = cursor
+        body = client.get(&quot;/invoices&quot;, params=params).json()
+        ...  # use body[&quot;data&quot;]
+        cursor = body[&quot;next_cursor&quot;]
+        if cursor is None:
+            break
+Rolled back: every file is exactly as it was.
+Output of the verify command (last lines):
+    F                                                                                            [100%]
+    ============================================ FAILURES =============================================
+    _____________________________________ test_totals_and_labels ______________________________________
+    
+        def test_totals_and_labels():
+            with make_client() as client:
+    &gt;           invoices = fetch_invoices(client)
+                           ^^^^^^^^^^^^^^^^^^^^^^
+    
+    consumer\test_billing.py:6: 
+    _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+    
+    client = &lt;httpx.Client object at 0x0000025FBE5DF380&gt;
+    
+        def fetch_invoices(client: httpx.Client) -&gt; list[dict]:
+            invoices = []
+            page = 1
+            while True:
+                resp = client.get(&quot;/invoices&quot;, params={&quot;page&quot;: page, &quot;limit&quot;: 2}, headers={&quot;Authorization&quot;: f&quot;Bearer {API_KEY}&quot;})
+                resp.raise_for_status()
+                body = resp.json()
+                invoices.extend(body[&quot;data&quot;])
+    &gt;           if not body[&quot;has_more&quot;]:
+                       ^^^^^^^^^^^^^^^^
+    E           KeyError: &#x27;has_more&#x27;
+    
+    consumer\billing.py:22: KeyError
+    ===================================== short test summary info =====================================
+    FAILED consumer\test_billing.py::test_totals_and_labels - KeyError: &#x27;has_more&#x27;
+    1 failed in 0.41s
+Patch: .driftpilot\reports\fix.patch</pre></section><section class="card wide"><h3>The suggestion in the report</h3><p class="lede">The report carries a sketch of the new loop. <code>driftpilot fix --llm</code> can ask Claude to write it, still behind the same test gate.</p><pre class="term json">payflow.list_invoices now pages by cursor (request parameter &#x27;cursor&#x27;, response field &#x27;$.next_cursor&#x27;); it used to page by page (request parameter &#x27;page&#x27;, response field &#x27;$.has_more&#x27;).
+Your loop at consumer/billing.py:17 sends &#x27;page&#x27; and reads &#x27;$.has_more&#x27;.
+
+A loop for the new scheme:
+
+cursor = None
+while True:
+    params = dict(base_params)
+    if cursor:
+        params[&quot;cursor&quot;] = cursor
+    body = client.get(&quot;/invoices&quot;, params=params).json()
+    ...  # use body[&quot;data&quot;]
+    cursor = body[&quot;next_cursor&quot;]
+    if cursor is None:
+        break</pre></section></article>
+<p class="foot">Generated by <code>python demo/make_showcase.py</code> from a real run: a local FastAPI server (<code>demo/provider/app.py</code>), the consumer in <code>demo/consumer/</code>, and the DriftPilot CLI. The API key shown as <code>***</code> is a demo key. Nothing on this page was typed in by hand.</p>
+</div></body></html>

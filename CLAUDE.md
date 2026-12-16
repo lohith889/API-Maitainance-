@@ -143,8 +143,10 @@ class VerifyConfig(BaseModel):
     timeout_s: float = 600
 
 class LLMConfig(BaseModel):
-    model: str = "claude-opus-5-5"
+    provider: Literal["anthropic", "groq"] = "anthropic"   # D89
+    model: str = "claude-opus-5-5"       # a groq config that names no model gets "openai/gpt-oss-120b"
     max_tokens: int = 16000
+    attempts: int = 1                    # 1-5: model retries after a rollback (D90)
 
 class DriftConfig(BaseModel):
     version: Literal[1]
@@ -717,8 +719,9 @@ Every command takes `--config/-c` (default `driftpilot.yaml`). Output goes throu
 | `snapshot [--api] [--endpoint] [--force]` | `probe_all` + `snapshot_webhook`, then save the baselines. Refuse to overwrite an existing baseline without `--force` (exit 2). Write `<state_dir>/.gitignore` (`observed/`, `reports/`, `usage.json`, `events.jsonl`) if missing. | 0 ok · 1 some endpoint had an error · 2 |
 | `scan [--json]` | Print a per-endpoint table (call sites, reads, unresolved, auth sites, pagination sites). Write `usage.json` with file, line, path, access, context and reason, but no spans. `--json` also prints it. | 0 · 2 |
 | `check [--fail-on breaking/risky/never] [--offline] [--events PATH]` | Probe and save the observed contracts (`--offline`: load the existing ones), then diff against the baselines, scan, classify, `attach_suggestions` (Phase 7+), and merge events (Phase 8+). Render to the terminal and write the md and json reports. Warn about endpoints that have no baseline. | 0 nothing at/above the threshold · 1 findings at/above it · 2 |
-| `fix [--dry-run] [--llm] [--no-verify]` | Requires an observed contract for every baseline (otherwise exit 2: "run driftpilot check first"). Then diff, scan fresh, classify, `run_fix`, and print the outcome and patch path. | 0 everything fixed and verified, or nothing to fix · 1 findings remain or rolled back · 2 |
+| `fix [--dry-run] [--llm] [--llm-only] [--no-verify]` | Requires an observed contract for every baseline (otherwise exit 2: "run driftpilot check first"). Then diff, scan fresh, classify, `run_fix`, and print the outcome and patch path. `--llm-only` skips the rule-based fixers and gives every finding to the model (implies `--llm`, D90). After a fix that kept something it writes `reports/last-fix.json` (D91). | 0 everything fixed and verified, or nothing to fix · 1 findings remain or rolled back · 2 |
 | `accept [--api] [--endpoint]` | `ContractStore.accept`, printing the moved files. | 0 · 2 |
+| `pr [--branch] [--base] [--push] [--dry-run]` | After `fix`: branch `driftpilot/<api>-<fingerprint>`, one commit of the changed `.py` files under `code.paths`, and `reports/pr-body.md`. `--push` pushes and opens a draft PR with `gh`. Never force-pushes, approves or merges (D91). | 0 · 2 |
 
 ## 5. Demo scenario: PayFlow
 
@@ -1298,7 +1301,7 @@ Agents tick a phase only when its gate passes.
 
 ### Current state (updated 2026-12-16)
 
-**All eleven phases (0-10) are done and ticked.** Gate output at this point: `python -m pytest -q` gives 753 passed (748 before phase 10 plus 5 e2e), `ruff check .` gives "All checks passed!", and `python demo/run_demo.py --non-interactive` exits 0 with "All 20 checks passed: every stage behaved as expected."
+**All eleven phases (0-10) are done and ticked.** Gate output at this point: `python -m pytest -q` gives 815 passed (754 at the end of phase 10, plus the agent-driven demo's 61 tests, D89-D93), `ruff check .` gives "All checks passed!", and `python demo/run_demo.py --non-interactive` exits 0 with "All 20 checks passed: every stage behaved as expected."
 
 | Area | Where | Tests |
 |---|---|---|
@@ -1310,7 +1313,7 @@ Agents tick a phase only when its gate passes.
 | Fixers and `fix` (incl. `--llm`) | `fixers/` (`edit`, `rename_key`, `type_coerce`, `auth_move`, `pagination`, `llm`) | `test_fixers` 95, `test_llm` 39 |
 | Runtime watcher, webhooks, `check --events` | `watch.py` | `test_watch` 47 |
 | Verification pass | all of the above | `test_coverage_gaps` 44 |
-| End-to-end demo, CI example | `demo/run_demo.py`, `examples/github-workflow.yml` | `test_e2e` 5 (marker `e2e`) |
+| End-to-end demo, CI example | `demo/run_demo.py`, `examples/github-workflow.yml` | `test_e2e` 6 (marker `e2e`) |
 
 **What has been run for real, not only in tests.** The §5.4 demo flow (v1 snapshot, v2 `check`/`fix`/`accept`, v3 `check`, `fix`, `fix --llm`) was run against a live uvicorn server with the demo consumer's own pytest as the verify command, after each of phases 7, 8 and 9 (only the Claude reply was faked). The package installs from `pyproject.toml` into a clean venv and the whole suite passes against that installed wheel. The Claude call was run through the real `anthropic` SDK against a mock transport (see D77).
 
@@ -1657,3 +1660,30 @@ Phase 10 implementation notes (2026-12-16). These are additions within the spec;
   - The Status banner says what has and has not been exercised for real (Python 3.10, the live Anthropic API).
   - The Demo section documents the `run_demo.py` flags and the CI section describes the real workflow.
   - Checked mechanically: both YAML blocks load through `load_config` (the config reference with `<api-name>` replaced), and every flag in the CLI reference exists in `--help`.
+
+Extras added after phase 10 (2026-12-16), at the user's request for something to "run and see". Not part of any phase; nothing specified changed. Pending user review.
+
+- **D88. Three demo front ends, all built on the real CLI.**
+  - `demo/live_demo.py`: an interactive local page. One FastAPI server hosts the PayFlow provider (mounted at `/payflow`) and the page; buttons switch the provider version and run the app, its tests and `snapshot`/`check`/`fix`/`accept` as subprocesses in a scratch copy (`demo/.live/`, gitignored, removed on exit, `--workdir` to move it). It binds `127.0.0.1` only and runs one command at a time (409 otherwise). Covered by `test_e2e::test_live_demo_page_end_to_end`, which drives its HTTP API through v1, the v2 fix, the v3 rollback and `reset`; that test found a real `global` ordering bug in `main`.
+  - `demo/make_showcase.py`: runs the real flow once and writes `demo/showcase.html` (a self-contained page: API responses, app output, findings, patches). The demo key is replaced by `***` in all text.
+  - `pyproject.toml` gets a per-file `E501` exemption for these two files, because they embed CSS, HTML and JavaScript.
+
+Agent-driven demo, Groq backend, `fix --llm-only` and `pr` (2026-12-16). Added at the user's request ("move from a deterministic app to an agent-driven one: the agent must change the code and give a PR; build a dummy app with its own external API; fully LLM-assisted; keep the current demo"). Not part of any phase; the PayFlow demo, every earlier test and every earlier interface are unchanged. §4.3, §4.13 and §8 were updated to match. **Pending user review.**
+
+- **D89. Groq as a second model backend (deviation from Phase 9, which said the model is Claude through the `anthropic` package).** The user chose Groq (an open-model API with an OpenAI-compatible chat endpoint) and supplied a key. `llm.provider: groq` selects it.
+  - *No new dependency (rule 9).* `fixers/groq.py` talks plain HTTPS through `httpx`, which was already required. `GroqClient` exposes the one method the LLM stage already calls, `client.beta.messages.parse(...)`, so prompt building, validation, the re-scan, the verify command and the rollback are the same code for both providers. `betas` and `fallbacks` (Claude-only) are accepted and ignored.
+  - *Defaults checked live, not assumed.* The model list of the user's key (2026-12-16) offered `openai/gpt-oss-120b` and `qwen/qwen3.8-27b` as chat models; the default is `openai/gpt-oss-120b`. Both `json_schema` (strict) and `json_object` response formats worked; the client asks for the schema and falls back to `json_object` if a model rejects it.
+  - *Credentials (S1).* The key comes from `GROQ_API_KEY` only (`GROQ_BASE_URL` moves the endpoint, which the tests use). It is never read from the config, never put in a prompt, log, repr or error message (a server message that echoes it is scrubbed). A 401/403 is reported as `LLM unavailable` with no retry; 429 and 5xx are retried after the server's `retry-after` (capped at 30 s) up to 3 times.
+  - *Privacy.* With any provider the function source (and, on a retry, the tests' output) leaves the machine; the README now says so in plain words.
+  - *Tests (S9).* `tests/test_groq.py` uses `httpx.MockTransport` only. The only real Groq calls are the ones `demo/agentic/run_agentic_demo.py` makes when a person runs it.
+  - *Wording.* Notes name the model that did the work (`fixed by openai/gpt-oss-120b: ...`); for Claude they still read `fixed by Claude: ...`.
+- **D90. `fix --llm-only` and the retry loop.** `run_fix` gained optional keyword parameters `llm_only` and `llm_attempts` (rule 2 allows this); `FixOutcome` gained `llm_fixed`, `attempts`, `drafts` and `rescan_output`.
+  - *`--llm-only`* skips the rule-based fixers: every BREAKING/RISKY finding with an `auto` or `assisted` plan goes to the model, grouped by function as before. Findings with plan `none` are left alone. A dry run never calls the model, as before (S8 unchanged: no client without the flag).
+  - *Retry.* If nothing was kept and the model's own work is what failed (the re-scan still rates a finding unsafe, the tests fail, or a proposal was rejected), the whole fix runs again, up to `llm.attempts` times. **Every attempt starts from the original files** (the previous one was rolled back byte for byte), so what is finally kept is always proven. The next request carries: the reason, the tail of the tests' output, which findings the re-scan still saw and where, and the model's own rolled-back code for that function.
+  - *Why those three pieces of feedback.* Live runs showed the model making the same mistake (treating a weight in grams as kilograms) and a re-scan failure that the CLI explained with one unhelpful sentence. In debugging runs the model corrected the unit mistake on the second attempt once it saw the failing test output. Whether also showing it its own rolled-back code helps further was **not measured**; it was added because it costs little and the model otherwise starts from scratch each time. No retry happens when something was already kept.
+  - *Not changed.* The gates, the all-or-nothing rollback (S5) and the hash checks are exactly those of Phase 7/9.
+- **D91. `driftpilot pr` and `reports/last-fix.json`.** The spec stops at "fix" and leaves the pull request to the CI example; this adds the step as a command. It uses `git` (and `gh` only with `--push`) through an injectable runner.
+  - *Safety.* It stages **only `.py` files under `code.paths` that `fix` changed** (a tracked `.pyc` that changed because the app ran is not staged; this was a real bug, found by the live demo and covered by `test_pr_commits_python_sources_only`). It refuses when anything else is staged, when the branch name is invalid or taken, when there is nothing to commit, and outside a git repository. It never force-pushes, merges, approves or edits history; `--push` opens a **draft**. The description and commit message are redacted (S1). The new branch is checked out; no commit is added to the previous one.
+  - *The fix record.* A clean `check` after a good fix rewrites `drift-report.json` with nothing in it, so `pr` had nothing to describe (found by the live demo). `fix` now writes `reports/last-fix.json` (the findings it kept, the model's notes, the attempt count) when it kept something, and `pr` prefers it over the drift report. It is written only when something was kept, so a later failed run cannot overwrite a good record whose changes are still uncommitted.
+- **D92. The agent-driven demo (`demo/agentic/`).** ParcelHub (our own fake shipping API, v1/v2/v3) and ShipDesk (a dispatch-board app: `dispatch.py` reads the API, `render.py` and `main.py` do not). The drift is chosen so that rules cannot follow it: a rename plus two structural changes, one with a **unit change** (kilograms to grams) that a naive rename gets wrong, then auth and paging. `run_agentic_demo.py` runs v1, v2 and v3 in a scratch git repository and needs `GROQ_API_KEY`; it is not part of the gate (no key, and a model call is not repeatable). It exits 2 with instructions without a key.
+- **D93. What the live runs showed (honest record, not a reliability claim).** Five runs of the whole demo with `openai/gpt-oss-120b` on 2026-12-16, during development, before and after the changes above: two ended with every attempt rolled back at the v2 fix (once the model kept the grams mistake, once the re-scan rejected its code three times, for a reason that was not recorded); one fixed v2 in one attempt, but its later stages were not recorded; one fixed v2 on the third attempt and then exposed the `pr` bug above; the last, after that fix, passed all 23 checks (v2 and v3 fixed by the model alone, two branches, two descriptions). The safety net held in every failed run (files restored byte for byte, nothing committed). A model that never gets it right is rolled back, not merged, which is the design; but it means this demo can fail for reasons that are not bugs. Treat the pass rate as unmeasured: the plan in `reports/Agent driven API drift PR bot.md` says to build an eval set first.

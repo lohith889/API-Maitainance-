@@ -1,7 +1,7 @@
 """The ``driftpilot`` command line (CLAUDE.md section 4.13).
 
-Commands: ``snapshot``, ``scan``, ``check``, ``fix`` and ``accept``. ``fix --llm`` adds
-Claude-assisted fixes (opt-in).
+Commands: ``snapshot``, ``scan``, ``check``, ``fix``, ``accept`` and ``pr``. ``fix --llm``
+adds model-assisted fixes (opt-in); ``fix --llm-only`` lets the model fix everything.
 
 Exit codes: 0 ok, 1 findings or endpoint failures, 2 tool or config errors.
 """
@@ -38,7 +38,8 @@ from driftpilot.contract import (
     utc_timestamp,
 )
 from driftpilot.diff import Change, diff_contracts
-from driftpilot.fixers import FixOutcome, attach_suggestions, run_fix
+from driftpilot.fixers import FixOutcome, attach_suggestions, run_fix, write_fix_record
+from driftpilot.pr import PrError, create_pr
 from driftpilot.watch import runtime_findings
 
 app = typer.Typer(
@@ -151,10 +152,10 @@ def _warn(message: str) -> None:
 
 @contextlib.contextmanager
 def _exit_2_on_errors() -> Iterator[None]:
-    """ConfigError and ContractError print a readable message and exit 2 (no traceback)."""
+    """Config, contract and pull request errors print a readable message and exit 2."""
     try:
         yield
-    except (ConfigError, ContractError) as exc:
+    except (ConfigError, ContractError, PrError) as exc:
         _error(str(exc))
         raise typer.Exit(code=2) from None
 
@@ -485,7 +486,15 @@ def fix(
         bool, typer.Option("--dry-run", help="Write fix.patch without touching any file.")
     ] = False,
     llm: Annotated[
-        bool, typer.Option("--llm", help="Let Claude draft fixes for assisted findings.")
+        bool,
+        typer.Option("--llm", help="Let the model draft fixes for assisted findings."),
+    ] = False,
+    llm_only: Annotated[
+        bool,
+        typer.Option(
+            "--llm-only",
+            help="Skip the rule-based fixers: the model fixes every finding (implies --llm).",
+        ),
     ] = False,
     no_verify: Annotated[
         bool, typer.Option("--no-verify", help="Do not run the verify test command.")
@@ -517,8 +526,11 @@ def fix(
         findings = classify_changes(changes, index, cfg)
         attach_suggestions(findings, index, cfg)
         outcome = run_fix(
-            cfg, findings, index, dry_run=dry_run, verify=not no_verify, use_llm=llm
-        )
+            cfg, findings, index, dry_run=dry_run, verify=not no_verify, use_llm=llm or llm_only,
+            llm_only=llm_only,
+        )  # fmt: skip
+        if not dry_run and outcome.applied:
+            write_fix_record(cfg, findings, outcome, generated_at=utc_timestamp())
 
     _print_fix(cfg, findings, outcome, dry_run=dry_run, verify=not no_verify)
     raise typer.Exit(code=1 if outcome.remaining or outcome.rolled_back else 0)
@@ -548,7 +560,7 @@ def _print_fix(
             soft_wrap=True,
         )
         note = outcome.notes.get(finding_id, "")
-        if note.startswith("fixed by Claude"):
+        if note.startswith("fixed by "):
             console.print(f"    {escape(_safe_text(note))}", soft_wrap=True)
     for finding_id in outcome.remaining:
         finding = by_id[finding_id]
@@ -561,8 +573,14 @@ def _print_fix(
         if finding.fix.suggestion:
             for line in finding.fix.suggestion.splitlines():
                 console.print(f"    {escape(_safe_text(line))}", soft_wrap=True)
+    if outcome.attempts > 1:
+        console.print(f"The model needed {outcome.attempts} attempts (each from the original).")
     if outcome.rolled_back:
         console.print("[bold red]Rolled back:[/] every file is exactly as it was.")
+        if outcome.rescan_output:
+            console.print("What the re-scan still found after the edit:")
+            for line in outcome.rescan_output.splitlines()[1:]:
+                console.print(f"    {escape(_safe_text(line))}", soft_wrap=True)
         if outcome.verify_returncode not in (None, 0) and outcome.verify_output:
             console.print("Output of the verify command (last lines):")
             for line in outcome.verify_output.splitlines():
@@ -606,3 +624,46 @@ def accept(
         console.print(f"{label:<9} {escape(_display_path(path))}", soft_wrap=True)
     count = sum(1 for p in moved if p.relative_to(cfg.state_dir).parts[0] == "baseline")
     console.print(f"{count} baseline(s) updated; the old ones are in history/")
+
+
+@app.command("pr")
+def pr_command(
+    ctx: typer.Context,
+    config: ConfigOption = None,
+    branch: Annotated[
+        str | None,
+        typer.Option("--branch", help="Branch name (default: driftpilot/<api>-<fingerprint>)."),
+    ] = None,
+    base: Annotated[
+        str | None, typer.Option("--base", help="Base branch of the pull request (with --push).")
+    ] = None,
+    push: Annotated[
+        bool,
+        typer.Option("--push", help="Push the branch and open a draft pull request with gh."),
+    ] = False,
+    dry_run: Annotated[
+        bool,
+        typer.Option("--dry-run", help="Write the description only; change nothing in git."),
+    ] = False,
+) -> None:
+    """Commit the fix on its own branch and prepare (or open) a draft pull request."""
+    with _exit_2_on_errors():
+        cfg = load_config(_config_path(ctx, config))
+        result = create_pr(cfg, branch=branch, base=base, push=push, dry_run=dry_run)
+
+    body = escape(_display_path(result.body_path))
+    if result.dry_run:
+        console.print(f"Dry run: git was not touched. Would commit on branch {result.branch}:")
+    else:
+        console.print(f"[green]Committed[/] {result.commit[:10]} on branch {result.branch}")
+    for name in result.files:
+        console.print(f"  {escape(name)}", soft_wrap=True)
+    console.print(f"Pull request title: {escape(result.title)}", soft_wrap=True)
+    console.print(f"Pull request description: {body}", soft_wrap=True)
+    if result.url:
+        console.print(f"[green]Draft pull request:[/] {result.url}", soft_wrap=True)
+    elif not result.dry_run and not result.pushed:
+        console.print(
+            f"Next: git push -u origin {result.branch}, then open a draft pull request "
+            f"with that description (or rerun with --push to let gh do it)."
+        )

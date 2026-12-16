@@ -307,3 +307,72 @@ def test_workflow_example_valid() -> None:
     assert "gh pr create" in text
     assert "--body-file .driftpilot/reports/drift-report.md" in text
     assert "secrets." in text
+
+
+def test_live_demo_page_end_to_end(tmp_path: Path) -> None:
+    """demo/live_demo.py: the interactive page's own API drives v1 -> v2 fix -> v3 rollback."""
+    port = _free_port()
+    base = f"http://127.0.0.1:{port}"
+    work = tmp_path / "live"
+    env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
+    env.pop("PAYFLOW_API_KEY", None)
+    log = tmp_path / "live.log"
+    with log.open("wb") as log_file:
+        proc = subprocess.Popen(
+            [
+                sys.executable, str(DEMO_DIR / "live_demo.py"), "--no-browser",
+                "--port", str(port), "--workdir", str(work),
+            ],  # fmt: skip
+            cwd=REPO_ROOT, env=env, stdout=log_file, stderr=subprocess.STDOUT,
+        )  # fmt: skip
+        try:
+            client = httpx.Client(base_url=base, timeout=120)
+            deadline = time.monotonic() + 30
+            while True:
+                assert proc.poll() is None, log.read_text(errors="replace")
+                try:
+                    if client.get("/api/state").json()["baseline"]:
+                        break
+                except (httpx.HTTPError, ValueError, KeyError):
+                    pass
+                assert time.monotonic() < deadline, log.read_text(errors="replace")
+                time.sleep(0.2)
+
+            assert "DriftPilot live demo" in client.get("/").text
+
+            def run(action: str) -> dict:
+                response = client.post(f"/api/run/{action}")
+                assert response.status_code == 200, response.text
+                return response.json()
+
+            def switch(version: str) -> None:
+                assert client.post("/api/version", json={"version": version}).status_code == 200
+
+            assert run("app")["exit"] == 0
+            switch("v2")
+            assert run("app")["exit"] != 0
+            assert run("check")["exit"] == 1
+            fixed = run("fix")
+            assert fixed["exit"] == 0
+            assert fixed["state"]["changed"] == [31, 36]
+            assert run("app")["exit"] == 0
+            assert run("check")["exit"] == 0
+            assert run("accept")["exit"] == 0
+            switch("v3")
+            assert run("check")["exit"] == 1
+            rolled = run("fix")
+            assert rolled["exit"] == 1
+            assert "Rolled back" in rolled["output"]
+            assert rolled["state"]["changed"] == [31, 36]  # still the v2 patch, nothing from v3
+            assert client.post("/api/version", json={"version": "v9"}).status_code == 422
+            assert client.post("/api/run/nope").status_code == 404
+            restarted = run("reset")
+            assert restarted["exit"] == 0
+            assert restarted["state"]["version"] == "v1" and restarted["state"]["changed"] == []
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
