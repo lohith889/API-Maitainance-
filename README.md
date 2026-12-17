@@ -106,6 +106,8 @@ or WSL Bubblewrap runner, independent unittest checks and review-only patch
 delivery. This is an experimental path for single-endpoint incidents. It is
 separate from the original function-level fixer and the ShipDesk dashboard.
 See the [live freight evaluation](docs/evaluations/freight.md) for the patch and review findings.
+To watch the agent repair a six-API application in your editor, see the
+[Order Hub demo](#order-hub-the-repository-agent-live-in-your-editor).
 
 ## Quickstart
 
@@ -194,6 +196,46 @@ driftpilot accept       # adopt the new behaviour as the baseline
 Use a **sandbox or test-mode key** for probing, never a production key with write access.
 
 ## Demo
+
+### Order Hub: the repository agent live in your editor
+
+`demo/orderhub/` is a back-office app (`hub/`) that depends on six provider APIs (shipping,
+payments, inventory, tax, CRM, notifications), each read through a different client pattern:
+a client class, an async client, a re-exported function, typed models and services that combine
+them. A local server plays all six providers; any one of them can switch to a v2 response that
+changes meaning, not just names (grams vs kilograms, decimal strings vs cents, reserved stock,
+basis points vs percent, split names with nulls, renamed delivery states).
+
+Nothing about the repair is scripted. The agent gets the saved contract change and the
+repository, then chooses what to search and read, plans, edits, runs the tests in the sandbox and
+revises. It is verified by independent checks it never sees (`demo/.hub/checks/`), and only a
+verified candidate is written into the checkout, so the file changes in VS Code and the diff
+appears in Source Control.
+
+Needs `GROQ_API_KEY` (environment or `.env`) and, on Windows, a WSL Ubuntu with `bwrap` and
+`prlimit` (`sudo apt install bubblewrap util-linux`); the agent's tests run there.
+
+```powershell
+python -m demo.orderhub serve              # terminal 1: the six providers on 127.0.0.1:8770
+python -m demo.orderhub setup              # creates demo/.hub/shop (a git repo) + demo/.hub/checks
+code demo/.hub/shop                        # its terminals get driftpilot, demo.orderhub, WSL distro
+
+# in a VS Code terminal of the shop:
+python -m hub.main                         # 10/10 sections OK
+driftpilot snapshot
+python -m demo.orderhub drift shipping     # a provider changes (prints the next commands)
+python -m hub.main                         # the dock and loading sections now fail
+driftpilot check
+driftpilot agent run --share-with-groq --checks ../checks/test_shipping.py --apply
+git diff ; git commit -am "migrate shipping" ; driftpilot accept
+```
+
+`agent run` streams the agent's notes as it works (`step`, `note`, `plan`, `edit`, `test`,
+`check`, `apply`). `python -m demo.orderhub master` runs all six incidents unattended (a fresh
+workspace, one drift at a time, accept after each verified repair) and prints a scorecard that
+also re-runs the held-out checks itself, so a "verified" that does not hold is reported as a
+**false success**. It is the master test for the agent; `tests/test_orderhub.py` proves the
+incidents and the controller offline with a scripted model.
 
 ### Interactive repair dashboard
 
@@ -381,6 +423,7 @@ output, or which finding the re-scan still saw and where) and shows it the code 
 | `driftpilot check [--fail-on breaking\|risky\|never] [--offline] [--events PATH]` | Probe (saving `.driftpilot/observed/`), diff against the baselines, scan your code, classify, and write `.driftpilot/reports/drift-report.md` and `.json`. Warns about endpoints with no baseline. `--offline` reuses the last observed contracts instead of probing. `--events PATH` also merges the drift the runtime watcher saw in real traffic (see below); a missing file is a warning, not an error. An endpoint that can't be probed is a RISKY `endpoint_unreachable` finding. | 0 nothing at/above threshold · 1 findings at/above threshold · 2 tool/config error |
 | `driftpilot fix [--dry-run] [--llm] [--llm-only] [--no-verify]` | Needs a prior `check`. Applies the `auto` fixes (rename a key, cast a changed type, move auth), re-scans to confirm each finding is now SAFE, runs `verify.test_command`, and **rolls back every file** if any step fails. Findings with no automatic fix stay, with a suggestion. `--dry-run` only writes the patch (and never calls Claude). Writes `.driftpilot/reports/fix.patch` (kept for review even after a rollback; a credential written in your code is shown as `***`). **`--llm`** then asks Claude to rewrite, one function at a time, the code that holds a finding no mechanical fixer could handle (a paging loop, an uncertain rename, a removed field). It needs `pip install 'driftpilot[llm]'` and credentials (`ant auth login`, or `ANTHROPIC_API_KEY`); without them those findings just stay, with the note `LLM unavailable: ...`. Claude's rewrite goes through the same gates as every other fix: a fresh scan must show the finding resolved and your tests must pass, or all files, the mechanical fixes included, are rolled back. **`--llm-only`** skips the rule-based fixers altogether: the model fixes every finding, the auto-fixable ones too (it implies `--llm`). With `llm.provider: groq` the model is the Groq one. With `llm.attempts` above 1 a rolled-back model fix is retried with the failure fed back. After a fix that kept something, `.driftpilot/reports/last-fix.json` records what was kept (for `pr`). | 0 everything fixed and verified, or nothing to fix · 1 findings remain or rolled back · 2 tool/config error (including a missing `check`) |
 | `driftpilot pr [--branch NAME] [--base BRANCH] [--push] [--dry-run]` | After `fix`: creates the branch `driftpilot/<api>-<fingerprint>`, commits **only the Python files the fix changed under `code.paths`** (anything else you have modified stays as it is, and if other changes are staged it stops), and writes the pull request description to `.driftpilot/reports/pr-body.md`: what drifted, how it was checked, how to undo it, and the patch (credentials shown as `***`). Your current branch gets no new commit (you end up on the new branch). `--push` also pushes the branch and opens a **draft** pull request with `gh`; it never force-pushes, approves or merges. `--dry-run` writes the description and changes nothing in git. Needs `git` (and `gh` for `--push`). | 0 · 2 (not a git repository, nothing to commit, branch taken, ...) |
+| `driftpilot agent run [--share-with-groq] [--checks FILE] [--apply] [--max-actions N] [--quiet]` | The repository agent on the saved incident (see the [agent guide](docs/agent-guide.md)). Streams live notes unless `--quiet`. `--apply` writes a **verified** candidate into the checkout after re-checking every file's hash (all files or none); otherwise it only writes `candidate.patch` under `.driftpilot/reports/agent/<job>/`. On Windows the sandbox runs in the WSL distro named by `DRIFTPILOT_WSL_DISTRO` (default `Ubuntu`). `agent status` and `agent report` show the latest job. | 0 verified or unaffected · 1 any other outcome · 2 tool/config error |
 | `driftpilot accept [--api A] [--endpoint E]` | Observed contract → baseline. The old baseline goes to `history/<UTC time>/`. Refuses (exit 2) to accept a contract whose probe failed, since that would hide real drift. Says so when there is nothing to accept. | 0 · 2 |
 
 All commands take `--config PATH` / `-c PATH` (default `./driftpilot.yaml`), either before or after the command: `driftpilot -c x.yaml check` and `driftpilot check -c x.yaml` are the same. If both are given, the one after the command wins.
@@ -467,6 +510,8 @@ demo/
   make_showcase.py             # writes showcase.html from a real run
   agentic/                     # the agent-driven demo: parcelhub/ (fake API), shipdesk/ (app),
                                #   driftpilot.yaml, run_agentic_demo.py (needs GROQ_API_KEY)
+  orderhub/                    # repository-agent demo + master test: six fake APIs (provider.py),
+                               #   the app template (shop/), incidents.py, python -m demo.orderhub
 examples/github-workflow.yml
 tests/
 ```

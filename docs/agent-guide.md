@@ -1,13 +1,13 @@
 # Repository agent preview
 
-DriftPilot can investigate one saved API incident, search a Python checkout and propose a coordinated patch. The existing `fix` command is separate. This preview never edits the original source, commits, accepts a baseline or opens a PR.
+DriftPilot can investigate one saved API incident, search a Python checkout and propose a coordinated patch. The existing `fix` command is separate. This preview never commits, accepts a baseline or opens a PR. It edits the original source only with `--apply`, and only after verification.
 
 ## Requirements
 
 - Use a trusted checkout. Run the CLI from an installed DriftPilot environment. Place the configuration at the checkout root. Use a state directory within that root.
 - Run `driftpilot snapshot` against the original API, then `driftpilot check` against the changed version. For this preview, only one endpoint should differ. The agent reads saved evidence. It does not re-probe.
 - Prepare a reproducing standard-library unittest under `tests/test*.py`. It should replay controlled provider data locally. Include an assertion about an actual consumer output.
-- Use Linux with Bubblewrap, prlimit and system Python 3.10 or newer, or Windows with these tools inside a WSL distribution named Ubuntu. The verifier runs system Python with no project virtual environment. The initial recipe supports a root package layout, standard-library imports and local Python modules. Pytest, arbitrary shell commands, external services and automatic dependency installation are not supported in this recipe.
+- Use Linux with Bubblewrap, prlimit and system Python 3.10 or newer, or Windows with these tools inside a WSL distribution. The distribution is `Ubuntu` unless `DRIFTPILOT_WSL_DISTRO` names another, for example `Ubuntu-26.04`. The verifier runs system Python with no project virtual environment. The initial recipe supports a root package layout, standard-library imports and local Python modules. Pytest, arbitrary shell commands, external services and automatic dependency installation are not supported in this recipe.
 - Choose `llm.provider: groq` in driftpilot.yaml for the model run. Put the key in the project root .env or process environment. Do not commit it. A key alone does not enable sharing.
 
 ## Read-only investigation
@@ -30,6 +30,10 @@ driftpilot agent run --share-with-groq --checks ../validation/test_business.py -
 driftpilot agent status
 driftpilot agent report
 ```
+
+`agent run` prints the job as it happens: the drift, the direct call sites, the original test result, each tool the model picks with its one-line note, its plan, every edit and test, the verification evidence and the outcome. Pass `--quiet` to print only the outcome.
+
+Add `--apply` to write a **verified** candidate into the checkout. Every source file is hash-checked against the snapshot first, and the files are written all or none. A candidate that is not verified, or a checkout that changed during the job, is never applied; the report says why. Review the change with your version control and undo it there. The [Order Hub demo](../README.md#order-hub-the-repository-agent-live-in-your-editor) shows this in an editor.
 
 The agent chooses its tools. It can inspect files, follow imports, search references, plan, edit multiple files, create Python modules, test and discard changes. An edit applies only to the candidate. The controller restricts test changes, new dependencies and paths. The agent can request up to five exploratory test runs. Default limits are 24 model turns and eight minutes checked between calls. Individual requests, provider retries and final checks may extend the wall time. The limits do not guarantee a monetary spend cap.
 

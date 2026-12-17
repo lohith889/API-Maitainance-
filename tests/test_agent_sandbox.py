@@ -74,3 +74,27 @@ def test_runner_never_falls_back_to_host(monkeypatch):
     monkeypatch.setattr(subprocess, "run", unavailable)
     assert Sandbox().test(FILES).status == "blocked"
     assert len(calls) == 1
+
+
+def test_wsl_distro_is_configurable(monkeypatch):
+    import subprocess
+    import sys
+
+    from driftpilot.agent import sandbox
+
+    assert sandbox.wsl_distro() in ("Ubuntu", sandbox.os.environ.get("DRIFTPILOT_WSL_DISTRO"))
+    monkeypatch.setenv("DRIFTPILOT_WSL_DISTRO", "Ubuntu-26.04")
+    assert sandbox.wsl_distro() == "Ubuntu-26.04"
+    monkeypatch.setenv("DRIFTPILOT_WSL_DISTRO", "--exec rm")
+    assert sandbox.wsl_distro() == "Ubuntu"
+    monkeypatch.setenv("DRIFTPILOT_WSL_DISTRO", "Ubuntu-26.04")
+    seen = []
+
+    def capture(cmd, **kwargs):
+        seen.append(cmd)
+        raise FileNotFoundError
+
+    monkeypatch.setattr(subprocess, "run", capture)
+    monkeypatch.setattr(sys, "platform", "win32")
+    assert Sandbox().test(FILES).status == "blocked"
+    assert seen[0][:3] == ["wsl.exe", "-d", "Ubuntu-26.04"]

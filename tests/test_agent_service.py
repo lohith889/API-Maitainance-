@@ -109,3 +109,88 @@ def test_provider_body_and_key_never_in_report(tmp_path):
     data = json.loads(report.read_text())
     assert data["status"] == "failed" and "429" in data["summary"]
     assert "PRIVATE-DETAIL" not in report.read_text()
+
+
+def _freight_steps():
+    model = "freight/model.py"
+    mapper = "freight/mapper.py"
+    return iter(
+        [
+            action("search", target="mass_kg", value="Find every reader of the old field."),
+            action("plan", model + "," + mapper, value="nested mass with units; convert in mapper"),
+            action("read", model, value="Read the typed model before replacing it."),
+            action("edit", model, target="", value=REFERENCE[model]),
+            action("read", mapper),
+            action("edit", mapper, value=REFERENCE[mapper]),
+            action("test", value="Check the reproduction now passes."),
+            action("finish", value="Parsed nested mass and converted grams"),
+        ]
+    )
+
+
+def test_apply_writes_verified_candidate_and_streams_notes(tmp_path):
+    cfg = project(tmp_path)
+    steps = _freight_steps()
+    notes = []
+    report = run(
+        cfg,
+        model=lambda messages: next(steps),
+        box=Runner("failed", "passed", "passed", "failed", "passed"),
+        oracle=ORACLE,
+        apply=True,
+        notes=lambda kind, text: notes.append((kind, text)),
+    )
+    data = json.loads(report.read_text())
+    assert data["status"] == "verified", data
+    assert data["applied"] == sorted(REFERENCE)
+    for path, source in REFERENCE.items():
+        assert (tmp_path / path).read_bytes() == source.encode()
+    kinds = [kind for kind, _ in notes]
+    for kind in ("info", "drift", "tool", "agent", "plan", "edit", "test", "check", "applied"):
+        assert kind in kinds, kind
+    assert ("agent", "Find every reader of the old field.") in notes
+    assert notes[-1][0] == "result" and notes[-1][1].startswith("verified")
+    assert "Applied to the checkout" in (report.parent / "report.md").read_text()
+
+
+def test_apply_only_after_verification(tmp_path):
+    cfg = project(tmp_path)
+    steps = _freight_steps()
+    report = run(
+        cfg,
+        model=lambda messages: next(steps),
+        box=Runner("failed", "passed", "passed", "failed", "failed"),
+        oracle=ORACLE,
+        apply=True,
+    )
+    data = json.loads(report.read_text())
+    assert data["status"] == "needs_review" and "applied" not in data
+    for path, source in FILES.items():
+        assert (tmp_path / path).read_bytes() == source.encode()
+
+
+def test_apply_refuses_a_checkout_changed_since_the_snapshot(tmp_path):
+    import pytest
+
+    from driftpilot.agent.sandbox import Snapshot
+    from driftpilot.agent.service import apply_candidate
+    from driftpilot.agent.workspace import Workspace
+
+    cfg = project(tmp_path)
+    w = Workspace(Snapshot.read(tmp_path), cfg, Runner())
+    w.files.update(REFERENCE)
+    (tmp_path / "warehouse/schedule.py").write_bytes(b"# a developer edit\n")
+    with pytest.raises(ValueError):
+        apply_candidate(w)
+    for path in REFERENCE:
+        assert (tmp_path / path).read_bytes() == FILES[path].encode()
+
+
+def test_cli_streams_notes_and_accepts_apply(tmp_path, run_cli):
+    project(tmp_path)
+    cfg = str(tmp_path / "driftpilot.yaml")
+    result = run_cli("agent", "run", "-c", cfg, "--apply")
+    assert result.exit_code == 1, result.output
+    assert "Snapshot" in result.output and "needs_review" in result.output
+    quiet = run_cli("agent", "run", "-c", cfg, "--quiet")
+    assert "Snapshot" not in quiet.output

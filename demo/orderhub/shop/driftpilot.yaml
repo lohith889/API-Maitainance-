@@ -1,0 +1,33 @@
+version: 1
+apis:
+  shipping:
+    base_url: http://127.0.0.1:8770/shipping
+    endpoints:
+      - {id: parcels, path: /parcels}
+  payments:
+    base_url: http://127.0.0.1:8770/payments
+    endpoints:
+      - {id: charges, path: /charges, params: {status: succeeded}}
+  inventory:
+    base_url: http://127.0.0.1:8770/inventory
+    endpoints:
+      - {id: stock, path: /stock}
+  tax:
+    base_url: http://127.0.0.1:8770/tax
+    endpoints:
+      - {id: rates, path: /rates}
+  customers:
+    base_url: http://127.0.0.1:8770/customers
+    endpoints:
+      - {id: customers, path: /customers}
+  notifications:
+    base_url: http://127.0.0.1:8770/notifications
+    endpoints:
+      - {id: outbox, path: /outbox}
+probe:
+  max_pages: 1
+  delay_s: 0
+code:
+  paths: [hub]
+llm:
+  provider: groq

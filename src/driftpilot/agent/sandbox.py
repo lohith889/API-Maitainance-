@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import stat
 import subprocess
@@ -15,6 +16,12 @@ from typing import Mapping
 
 _SKIP = {"__pycache__", "build", "dist", "node_modules", "venv", "env"}
 _LIMIT = 8_000_000
+
+
+def wsl_distro() -> str:
+    """The WSL distribution that hosts the runner on Windows (default ``Ubuntu``)."""
+    name = os.environ.get("DRIFTPILOT_WSL_DISTRO", "").strip() or "Ubuntu"
+    return name if re.fullmatch(r"[A-Za-z0-9][\w.-]{0,63}", name) else "Ubuntu"
 
 
 def safe_name(name: str) -> bool:
@@ -154,7 +161,7 @@ class Sandbox:
             raise ValueError("Invalid sandbox path")
         cmd = ["/usr/bin/python3", "-I", "-c", _LAUNCH]
         if sys.platform == "win32":
-            cmd = ["wsl.exe", "-d", "Ubuntu", "--cd", "/", "--exec", *cmd]
+            cmd = ["wsl.exe", "-d", wsl_distro(), "--cd", "/", "--exec", *cmd]
         try:
             proc = subprocess.run(
                 cmd,
