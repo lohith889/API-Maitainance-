@@ -1,0 +1,45 @@
+name: DriftPilot tests
+"on": [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Build wheel
+        run: python -m pip wheel --no-deps --wheel-dir dist .
+      - name: Install wheel and test dependencies
+        shell: bash
+        run: |
+          python - <<'PY'
+          import pathlib
+          import subprocess
+          import sys
+          import zipfile
+
+          wheel, = pathlib.Path("dist").glob("*.whl")
+          with zipfile.ZipFile(wheel) as archive:
+              for name in archive.namelist():
+                  if {".env", ".work", ".verify"} & set(pathlib.PurePosixPath(name).parts):
+                      raise SystemExit(f"Unexpected file in wheel: {name}")
+          subprocess.check_call([
+              sys.executable, "-m", "pip", "install", f"{wheel.as_posix()}[dev,llm]"
+          ])
+          PY
+          python -m pip check
+          python -I -m driftpilot --help
+      - run: python -m ruff check .
+      - run: python -m pytest -q -m "not e2e"
+      - name: Local API and scripted chat integration tests
+        run: python -m pytest -q -m e2e

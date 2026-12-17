@@ -565,7 +565,8 @@ def test_the_groq_adapter_drives_the_whole_pipeline(project_v2):
 # --------------------------------------------------------------------------- the CLI
 
 
-def test_fix_llm_only_without_a_key_changes_nothing(project_v2):
+def test_fix_llm_only_without_a_key_changes_nothing(project_v2, monkeypatch):
+    monkeypatch.chdir(project_v2.dir)
     before = project_v2.dispatch.read_bytes()
     result = project_v2.run("fix", "--llm-only", "-c", str(project_v2.config))
     assert result.exit_code == 1
@@ -846,7 +847,7 @@ def test_a_missing_gh_still_leaves_the_pushed_branch(fixed_project):
 
 
 def test_the_demo_script_asks_for_a_key_instead_of_failing(tmp_path):
-    env = {k: v for k, v in os.environ.items() if k != "GROQ_API_KEY"}
+    env = dict(os.environ, GROQ_API_KEY="")
     done = subprocess.run(
         [sys.executable, str(AGENTIC / "run_agentic_demo.py")],
         cwd=tmp_path,
@@ -869,3 +870,60 @@ def test_the_demo_sources_are_not_edited_by_a_fix(project_v2):
         cfg, findings, usage, llm_only=True, llm_client_factory=client.factory, runner=ok_runner
     )
     assert {p: p.read_bytes() for p in before} == before
+
+
+@pytest.mark.e2e
+@pytest.mark.parametrize("dashboard", [False, True])
+def test_shipdesk_full_demo_with_scripted_chat_server(tmp_path, dashboard):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+
+    calls = []
+    answers = {**V2_FIXES, **V3_FIX}
+
+    class Chat(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            name = function_name_in(body["messages"][-1]["content"])
+            calls.append(name)
+            proposal = dict(function_name=name, new_source=answers[name], explanation="fixture")
+            choice = dict(finish_reason="stop", message=dict(content=json.dumps(proposal)))
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps(dict(choices=[choice])).encode())
+
+    runner = tmp_path / "demo" / "agentic"
+    shutil.copytree(AGENTIC, runner, ignore=shutil.ignore_patterns(".work", "__pycache__"))
+    (tmp_path / ".env").write_text("GROQ_API_KEY=test-only", encoding="utf-8")
+    args = [sys.executable, str(runner / "run_agentic_demo.py"), "--model", "fixture"]
+    if dashboard:
+        shutil.copytree(DEMO_DIR / "dashboard", runner.parent / "dashboard")
+        args = [sys.executable, "-m", "demo.dashboard.server", "--worker"]
+    with ThreadingHTTPServer(("127.0.0.1", 0), Chat) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            result = subprocess.run(
+                args,
+                cwd=tmp_path,
+                env=dict({k: v for k, v in os.environ.items() if k != "GROQ_API_KEY"},
+                         GROQ_BASE_URL=f"http://127.0.0.1:{server.server_port}/v1",
+                         NO_PROXY="127.0.0.1", PYTHONIOENCODING="utf-8"),
+                capture_output=True, encoding="utf-8", timeout=480,
+            )
+        finally:
+            server.shutdown()
+            thread.join()
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert set(calls) == set(answers)
+    assert result.stdout.count("ShipDesk dispatch board") == 3
+    assert result.stdout.count("dispatch output matches v1") >= 2
+    if dashboard:
+        from demo.dashboard.server import parse
+
+        data = parse(result.stdout.splitlines())
+        assert data["complete"] and data["checks"] == 28
+        assert data["versions"]["v3"]["board"] == data["versions"]["v1"]["board"]
+        assert data["versions"]["v2"]["patch"]
+        assert "test-only" not in json.dumps(data)

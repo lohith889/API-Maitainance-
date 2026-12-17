@@ -20,12 +20,14 @@ import json
 import os
 import time
 from collections.abc import Callable
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import httpx
 from pydantic import BaseModel, ValidationError
 
+from driftpilot.credentials import groq_key
 from driftpilot.fixers.llm import LLMUnavailable
 
 DEFAULT_BASE_URL = "https://api.groq.com/openai/v1"
@@ -160,7 +162,7 @@ class GroqClient:
 
 def groq_client_factory() -> GroqClient:
     """A client from ``GROQ_API_KEY`` (and ``GROQ_BASE_URL``, if set)."""
-    key = os.environ.get(ENV_KEY, "").strip()
+    key = groq_key(Path.cwd())
     if not key:
         raise LLMUnavailable(
             f"{ENV_KEY} is not set (create a key at console.groq.com and export it)"

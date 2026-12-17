@@ -18,7 +18,8 @@ dependencies = [
 
 [project.optional-dependencies]
 demo = ["fastapi>=0.115", "uvicorn>=0.30"]
-dev = ["pytest>=8", "ruff>=0.6", "fastapi>=0.115", "uvicorn>=0.30"]
+# The in-process provider fixtures exchange httpx objects with TestClient.
+dev = ["pytest>=8", "ruff>=0.6", "fastapi>=0.115,<0.116", "uvicorn>=0.30", "httpx<0.29"]
 llm = ["anthropic"]
 
 [project.scripts]

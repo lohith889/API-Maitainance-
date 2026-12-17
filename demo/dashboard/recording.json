@@ -1,0 +1,194 @@
+{
+  "checks": 28,
+  "versions": {
+    "v1": {
+      "checks": [
+        "snapshot exits 0",
+        "the app's tests pass",
+        "dispatch board rendered"
+      ],
+      "board": [
+        "ShipDesk dispatch board",
+        "=======================",
+        "",
+        "Weight per carrier (kg):",
+        "  nimbus     4.50",
+        "  swift      4.30",
+        "",
+        "Shipments per country:",
+        "  DE  3",
+        "  FR  2",
+        "",
+        "Open shipments (3):",
+        "  PH1002 -> Paris (in_transit)",
+        "  PH1003 -> Munich (in_transit)",
+        "  PH1004 -> Lyon (pending)"
+      ],
+      "patch": [],
+      "summaries": [],
+      "error": ""
+    },
+    "v2": {
+      "checks": [
+        "the app's tests fail",
+        "check exits 1: the API drifted",
+        "3 BREAKING and 3 SAFE finding(s)",
+        "fix --llm-only exits 0: every finding fixed and verified",
+        "the model, not a rule, made every fix",
+        "the app's tests pass",
+        "dispatch board rendered",
+        "dispatch output matches v1",
+        "check is clean after the fix",
+        "pr puts the fix on its own branch",
+        "the branch is driftpilot/...",
+        "accept makes the observed API the new baseline"
+      ],
+      "board": [
+        "ShipDesk dispatch board",
+        "=======================",
+        "",
+        "Weight per carrier (kg):",
+        "  nimbus     4.50",
+        "  swift      4.30",
+        "",
+        "Shipments per country:",
+        "  DE  3",
+        "  FR  2",
+        "",
+        "Open shipments (3):",
+        "  PH1002 -> Paris (in_transit)",
+        "  PH1003 -> Munich (in_transit)",
+        "  PH1004 -> Lyon (pending)"
+      ],
+      "patch": [
+        "--- a/shipdesk/dispatch.py",
+        "+++ b/shipdesk/dispatch.py",
+        "@@ -34,14 +34,20 @@ def weight_by_carrier(shipments: list[dict]) -> dict[str, float]:",
+        "     totals: dict[str, float] = {}",
+        "     for shipment in shipments:",
+        "         carrier = shipment[\"carrier\"]",
+        "-        totals[carrier] = totals.get(carrier, 0) + shipment[\"weight_kg\"]",
+        "+        # weight is now nested object with unit and value",
+        "+        weight_info = shipment.get(\"weight\", {})",
+        "+        weight_kg = weight_info.get(\"value\", 0)",
+        "+        # convert if unit is grams",
+        "+        if weight_info.get(\"unit\") == \"g\":",
+        "+            weight_kg = weight_kg / 1000",
+        "+        totals[carrier] = totals.get(carrier, 0) + weight_kg",
+        "     return {carrier: round(total, 2) for carrier, total in totals.items()}",
+        " ",
+        " ",
+        " def shipments_per_country(shipments: list[dict]) -> dict[str, int]:",
+        "     counts: dict[str, int] = {}",
+        "     for shipment in shipments:",
+        "-        country = shipment[\"destination\"][\"country\"]",
+        "+        country = shipment[\"destination_country\"]",
+        "         counts[country] = counts.get(country, 0) + 1",
+        "     return counts",
+        " ",
+        "@@ -49,9 +55,9 @@ def shipments_per_country(shipments: list[dict]) -> dict[str, int]:",
+        " def open_labels(shipments: list[dict]) -> list[str]:",
+        "     \"\"\"One label per shipment that is not delivered yet.\"\"\"",
+        "     return [",
+        "-        f'{shipment[\"tracking_number\"]} -> {shipment[\"destination\"][\"city\"]} ({shipment[\"status\"]})'",
+        "+        f'{shipment[\"tracking_number\"]} -> {shipment[\"destination_city\"]} ({shipment[\"state\"]})'",
+        "         for shipment in shipments",
+        "-        if shipment[\"status\"] != \"delivered\"",
+        "+        if shipment[\"state\"] != \"delivered\"",
+        "     ]"
+      ],
+      "summaries": [
+        [
+          3,
+          0,
+          3
+        ],
+        [
+          0,
+          0,
+          6
+        ]
+      ],
+      "error": "KeyError: 'weight_kg'"
+    },
+    "v3": {
+      "checks": [
+        "the app's tests fail",
+        "check exits 1: the API drifted",
+        "2 BREAKING and 0 SAFE finding(s)",
+        "fix --llm-only exits 0: every finding fixed and verified",
+        "the model, not a rule, made every fix",
+        "the app's tests pass",
+        "dispatch board rendered",
+        "dispatch output matches v1",
+        "check is clean after the fix",
+        "pr puts the fix on its own branch",
+        "the branch is driftpilot/...",
+        "accept makes the observed API the new baseline",
+        "each API change got its own branch"
+      ],
+      "board": [
+        "ShipDesk dispatch board",
+        "=======================",
+        "",
+        "Weight per carrier (kg):",
+        "  nimbus     4.50",
+        "  swift      4.30",
+        "",
+        "Shipments per country:",
+        "  DE  3",
+        "  FR  2",
+        "",
+        "Open shipments (3):",
+        "  PH1002 -> Paris (in_transit)",
+        "  PH1003 -> Munich (in_transit)",
+        "  PH1004 -> Lyon (pending)"
+      ],
+      "patch": [
+        "--- a/shipdesk/dispatch.py",
+        "+++ b/shipdesk/dispatch.py",
+        "@@ -13,19 +13,22 @@ def make_client() -> httpx.Client:",
+        " ",
+        " def fetch_shipments(client: httpx.Client) -> list[dict]:",
+        "     shipments = []",
+        "-    page = 1",
+        "+    cursor = None",
+        "     while True:",
+        "+        params = {\"limit\": 2}",
+        "+        if cursor is not None:",
+        "+            params[\"cursor\"] = cursor",
+        "         resp = client.get(",
+        "             \"/shipments\",",
+        "-            params={\"page\": page, \"limit\": 2},",
+        "-            headers={\"X-API-Key\": API_KEY},",
+        "+            params=params,",
+        "+            headers={\"Authorization\": f\"Bearer {API_KEY}\"},",
+        "         )",
+        "         resp.raise_for_status()",
+        "         body = resp.json()",
+        "         shipments.extend(body[\"data\"])",
+        "-        if not body[\"has_more\"]:",
+        "+        cursor = body.get(\"next_cursor\")",
+        "+        if not cursor:",
+        "             break",
+        "-        page += 1",
+        "     return shipments"
+      ],
+      "summaries": [
+        [
+          2,
+          0,
+          0
+        ],
+        [
+          0,
+          0,
+          2
+        ]
+      ],
+      "error": "401 Unauthorized"
+    }
+  },
+  "step": "driftpilot accept",
+  "complete": true
+}

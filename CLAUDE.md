@@ -1,6 +1,6 @@
 # CLAUDE.md: DriftPilot build spec
 
-This file is the source of truth for building DriftPilot. [README.md](README.md) describes the product for its users, and [plan.md](plan.md) is the short overview of the plan. This file says what to build, in what order, how the modules talk to each other, and which tests prove each phase is done. Agents work from this file.
+This file records the original build specification. See the [current plan](plan.md) for redevelopment priorities. [README.md](README.md) describes the product for its users, and the [original plan](docs/history/plan.md) summarizes the initial build. This file says what to build, in what order, how the modules talk to each other, and which tests prove each phase is done. Agents work from this file.
 
 Sections: 1 Mission · 2 Rules for agents · 3 Environment · 4 Interfaces · 5 Demo scenario · 6 Safety invariants · 7 Phases · 8 Progress · 9 Decisions log
 

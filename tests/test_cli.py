@@ -245,3 +245,25 @@ def test_accept_filters_and_unknown_names(project, run_cli):
     one = run_cli("accept", "-c", project.config, "--api", "payflow", "--endpoint", "list_invoices")
     assert one.exit_code == 0
     assert not (project.state / "observed" / "payflow" / "list_invoices.json").exists()
+
+
+def test_model_patch_requires_verification(project, run_cli):
+    for flag in ("--llm", "--llm-only"):
+        result = run_cli("fix", "-c", project.config, flag, "--no-verify")
+        assert result.exit_code == 2
+        assert "verify.test_command" in result.output
+
+
+def test_engine_matches_cli_and_reloads_usage(project, run_cli):
+    from collections import Counter
+
+    from driftpilot.config import load_config
+    from driftpilot.engine import analyze_saved
+
+    switch(project.provider, "v2")
+    assert run_cli("check", "-c", project.config).exit_code == 1
+    cfg = load_config(Path(project.config))
+    analysis = analyze_saved(cfg)
+    assert Counter(f.severity for f in analysis.findings) == Counter(severities(project))
+    assert analysis.index.call_sites
+    assert analyze_saved(cfg).index is not analysis.index

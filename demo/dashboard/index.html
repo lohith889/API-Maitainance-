@@ -1,0 +1,26 @@
+﻿<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DriftPilot · ShipDesk</title><link rel="stylesheet" href="/dashboard.css">
+<script defer src="/dashboard.js"></script></head>
+<body><header><div class="wrap bar">
+<strong class="logo"><svg width="31" height="31" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="9" fill="#67ebbd"/><path d="M5 17h6l4-9 3 16 4-9h5" fill="none" stroke="#10242a" stroke-width="2.7" stroke-linejoin="round"/></svg>DriftPilot</strong>
+<span class="divider">/</span><span class="sub">Integration lab</span><span id="connection">Checking Groq…</span>
+</div></header>
+<main class="wrap">
+<div class="intro"><div><div class="eyebrow">PARCELHUB &nbsp; → &nbsp; SHIPDESK</div>
+<h1>API repair dashboard</h1></div>
+<div class="controls"><button id="recorded">Recorded run</button><button id="current" hidden>Latest run</button><button id="start" class="primary">▶ &nbsp; Run live demo</button></div></div>
+<section class="hero"><div class="bar"><span id="mode"></span><span id="count"></span></div>
+<h2 id="status" aria-live="polite">Loading evidence…</h2>
+<div id="track"></div></section>
+<div class="grid">
+<section class="card"><div class="pad"><div id="version"></div><h2 id="title"></h2>
+<p id="description"></p><div id="error" hidden></div><div id="stats"></div></div>
+<div class="tabs"><button id="patch">Code changes</button><button id="checks">Checks</button></div>
+<div id="detail"></div></section>
+<section class="card"><div class="pad"><div class="bar"><div class="eyebrow">CONSUMER</div><span id="health"></span></div>
+<h2>ShipDesk</h2><p>Dispatch board · weights in kg</p><div id="board"></div></div></section>
+</div><footer>Local demonstration &nbsp; / &nbsp; Groq · openai/gpt-oss-120b &nbsp; / &nbsp; Model-only repairs</footer>
+</main>
+<dialog id="confirm"><h2>Start a live repair?</h2><p>This sends ShipDesk demo functions and test feedback to Groq and uses your API quota. Generated Python runs on this computer in a temporary project with your user permissions. The folder is not a sandbox.</p><p>The demo tests three API versions. Keep the server running until it finishes.</p><div class="controls"><button id="cancel">Cancel</button><button class="primary" id="launch">Start live run</button></div></dialog>
+</body></html>

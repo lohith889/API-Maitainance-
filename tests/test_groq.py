@@ -215,7 +215,8 @@ def test_the_key_is_not_in_the_clients_repr():
 # --------------------------------------------------------------------------- the factory
 
 
-def test_the_factory_needs_a_key(monkeypatch):
+def test_the_factory_needs_a_key(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("GROQ_API_KEY", raising=False)
     with pytest.raises(LLMUnavailable, match="GROQ_API_KEY"):
         groq.groq_client_factory()
@@ -244,3 +245,12 @@ def test_notes_name_the_model_that_did_the_work(write_config):
     groq_cfg = load_config(write_config(CONFIG + "llm:\n  provider: groq\n", name="g.yaml"))
     assert llm.who(anthropic_cfg) == "Claude"
     assert llm.who(groq_cfg) == "openai/gpt-oss-120b"
+
+
+def test_local_key(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    (tmp_path / ".env").write_text(f'GROQ_API_KEY="{KEY}"', encoding="utf-8-sig")
+    assert groq.groq_client_factory()._api_key == KEY
+    monkeypatch.setenv("GROQ_API_KEY", "override")
+    assert groq.groq_client_factory()._api_key == "override"

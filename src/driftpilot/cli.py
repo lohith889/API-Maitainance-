@@ -14,6 +14,7 @@ import logging
 import sys
 from collections import Counter
 from collections.abc import Iterator
+from dataclasses import asdict
 from enum import Enum
 from pathlib import Path
 from typing import Annotated, NoReturn
@@ -24,10 +25,10 @@ from rich.markup import escape
 from rich.table import Table
 from rich.text import Text
 
-from driftpilot import probe, report
+from driftpilot import onboarding, probe, report
 from driftpilot import usage as usage_scanner
+from driftpilot.agent.commands import app as agent_app
 from driftpilot.classify import Finding, sort_findings
-from driftpilot.classify import classify as classify_changes
 from driftpilot.config import ApiConfig, ConfigError, DriftConfig, EndpointConfig, load_config
 from driftpilot.contract import (
     AuthObservation,
@@ -37,7 +38,7 @@ from driftpilot.contract import (
     PaginationInfo,
     utc_timestamp,
 )
-from driftpilot.diff import Change, diff_contracts
+from driftpilot.engine import analyze
 from driftpilot.fixers import FixOutcome, attach_suggestions, run_fix, write_fix_record
 from driftpilot.pr import PrError, create_pr
 from driftpilot.watch import runtime_findings
@@ -51,6 +52,8 @@ app = typer.Typer(
     no_args_is_help=True,
     add_completion=False,
 )
+
+app.add_typer(agent_app, name="agent")
 
 console = Console()
 err_console = Console(stderr=True)
@@ -400,19 +403,17 @@ def check(
 
         observed = _observe(cfg, store, offline)
         baselines = {(c.api, c.endpoint_id): c for c in store.all("baseline")}
-        changes: list[Change] = []
-        for key, baseline in sorted(baselines.items()):
-            if key in observed:
-                changes.extend(diff_contracts(baseline, observed[key]))
-            else:
-                _warn(f"{key[0]}.{key[1]}: no observed contract to compare with its baseline")
-        for key in sorted(set(observed) - set(baselines)):
+        analysis = analyze(cfg, baselines, observed)
+        comparison = analysis.comparison
+        for key in comparison.missing_observations:
+            _warn(f"{key[0]}.{key[1]}: no observed contract to compare with its baseline")
+        for key in comparison.missing_baselines:
             _warn(f"{key[0]}.{key[1]} has no baseline; run driftpilot snapshot first")
 
-        index = usage_scanner.scan(cfg)
+        index = analysis.index
         for warning in index.warnings:
             _warn(warning)
-        findings = classify_changes(changes, index, cfg)
+        findings = analysis.findings
         if events is not None:
             findings = _merge_runtime(cfg, events, index, baselines, findings)
         attach_suggestions(findings, index, cfg)
@@ -503,27 +504,32 @@ def fix(
     """Apply verified fixes for the current findings, rolling back on failure."""
     with _exit_2_on_errors():
         cfg = load_config(_config_path(ctx, config))
+        if (llm or llm_only) and not dry_run and (
+            no_verify or not (cfg.resolved_test_command() or "").strip()
+        ):
+            _error("Model repairs require verify.test_command and verification enabled")
+            raise typer.Exit(code=2)
         store = ContractStore(cfg.state_dir)
         baselines = store.all("baseline")
         if not baselines:
             _error("no baseline contracts found; run driftpilot snapshot first")
             raise typer.Exit(code=2)
-        changes: list[Change] = []
-        for baseline in baselines:
-            observed = store.load("observed", baseline.api, baseline.endpoint_id)
-            if observed is None:
-                _error(
-                    f"no observed contract for {baseline.api}.{baseline.endpoint_id}; "
-                    "run driftpilot check first"
-                )
-                raise typer.Exit(code=2)
-            changes.extend(diff_contracts(baseline, observed))
+        analysis = analyze(
+            cfg,
+            {(c.api, c.endpoint_id): c for c in baselines},
+            {(c.api, c.endpoint_id): c for c in store.all("observed")},
+        )
+        comparison = analysis.comparison
+        if comparison.missing_observations:
+            api, endpoint = comparison.missing_observations[0]
+            _error(f"no observed contract for {api}.{endpoint}; run driftpilot check first")
+            raise typer.Exit(code=2)
 
         # A fresh scan, in this process: the byte offsets it records are what the fixers edit.
-        index = usage_scanner.scan(cfg)
+        index = analysis.index
         for warning in index.warnings:
             _warn(warning)
-        findings = classify_changes(changes, index, cfg)
+        findings = analysis.findings
         attach_suggestions(findings, index, cfg)
         outcome = run_fix(
             cfg, findings, index, dry_run=dry_run, verify=not no_verify, use_llm=llm or llm_only,
@@ -667,3 +673,50 @@ def pr_command(
             f"Next: git push -u origin {result.branch}, then open a draft pull request "
             f"with that description (or rerun with --push to let gh do it)."
         )
+
+
+@app.command()
+def discover(
+    root: Annotated[Path, typer.Argument()] = Path("."),
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """List Python HTTP calls offline without importing application code."""
+    with _exit_2_on_errors():
+        result = onboarding.discover(root)
+    if as_json:
+        typer.echo(json.dumps(asdict(result)))
+        return
+    for call in result.calls:
+        typer.echo(f"{call.file}:{call.line}  {call.method} {call.origin}{call.path}")
+    for warning in result.warnings:
+        _warn(warning)
+    typer.echo(f"{len(result.calls)} call(s), {len(result.warnings)} warning(s)")
+
+
+@app.command()
+def init(root: Annotated[Path, typer.Argument()] = Path(".")) -> None:
+    """Create a review-only driftpilot.yaml from discovered calls."""
+    with _exit_2_on_errors():
+        result = onboarding.discover(root)
+        for warning in result.warnings:
+            _warn(warning)
+        if not result.calls:
+            _warn("No supported HTTP calls found. No configuration written.")
+            raise typer.Exit(code=1)
+        path = onboarding.initialize(root, result)
+    typer.echo(f"Created {path}. Review endpoints, set probe: true where appropriate, "
+               "then run driftpilot doctor.")
+
+
+@app.command()
+def doctor(ctx: typer.Context, config: ConfigOption = None) -> None:
+    """Check local configuration and baseline coverage without contacting APIs."""
+    with _exit_2_on_errors():
+        errors, notes = onboarding.diagnose(load_config(_config_path(ctx, config)))
+    for note in notes:
+        typer.echo(note)
+    for error in errors:
+        _error(error)
+    if errors:
+        raise typer.Exit(code=1)
+    typer.echo("Local configuration checks passed. Network access was not tested.")

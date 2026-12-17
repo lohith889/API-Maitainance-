@@ -1,0 +1,52 @@
+--- a/freight/mapper.py
++++ b/freight/mapper.py
+@@ -1,4 +1,18 @@
+ from .model import Parcel as Box
+ 
+ def unload(rows):
+-    return [Box.parse(row).mass_kg for row in rows]
++    """Extract mass amounts from rows using the updated Parcel model.
++    Returns a list of float values representing the mass amount in kilograms for each row.
++    Handles unit conversion (e.g., grams to kilograms).
++    """
++    amounts = []
++    for row in rows:
++        parcel = Box.parse(row)
++        amount = parcel.mass.amount
++        unit = parcel.mass.unit.lower()
++        # Convert to kilograms
++        if unit == "g" or unit == "gram" or unit == "grams":
++            amount = amount / 1000.0
++        # Assume kilograms for "kg" or any other unit
++        amounts.append(amount)
++    return amounts
+\ No newline at end of file
+--- a/freight/model.py
++++ b/freight/model.py
+@@ -1,9 +1,23 @@
+ from dataclasses import dataclass
+ 
+ @dataclass
++class Mass:
++    amount: float
++    unit: str = "kg"
++
++@dataclass
+ class Parcel:
+-    mass_kg: float
++    mass: Mass
+ 
+     @classmethod
+     def parse(cls, row):
+-        return cls(row["mass_kg"])
++        # Prefer new nested mass structure
++        if "mass" in row and isinstance(row["mass"], dict):
++            mass_info = row["mass"]
++            amount = mass_info.get("amount")
++            unit = mass_info.get("unit", "kg")
++        else:
++            # Fallback to legacy field
++            amount = row.get("mass_kg")
++            unit = "kg"
++        return cls(Mass(amount, unit))
+\ No newline at end of file

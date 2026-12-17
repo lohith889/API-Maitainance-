@@ -428,6 +428,8 @@ def _prompt(
         " (same `def`/`async def`).",
         "- Make the minimal change that handles what changed. Keep everything else as it is:"
         " names, comments, structure, style.",
+        "- Preserve output units. If a measurement now includes a unit field, use it to"
+        " convert the value to the original units before aggregation.",
         "- Add no new imports. Use only names the function and its module already use.",
         "- Return only the function: no decorators, no other functions, no code outside it.",
         "- If the change cannot be handled inside this function, return the function unchanged"

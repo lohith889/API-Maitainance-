@@ -414,6 +414,7 @@ class _Scope:
         )
         self.nodes: list[ast.AST] = []
         self.locals: set[str] = set()
+        self.http_methods: dict[str, str] = {}
         self.declared_global: set[str] = set()
         self.env: dict[str, set[_Val]] = {}
         # (scope that owns the name, name, expression, mode): the name is bound to the value
@@ -594,6 +595,8 @@ class _FileScanner:
                     name = (alias.asname or alias.name).split(".")[0]
                     scope.locals.add(name)
                     scope.imports[name] = first_party
+                    if not first_party and n.module in {"requests", "httpx"}:
+                        scope.http_methods[name] = alias.name
             elif isinstance(n, ast.ExceptHandler) and n.name:
                 scope.locals.add(n.name)
             elif isinstance(n, ast.Lambda):
@@ -608,7 +611,7 @@ class _FileScanner:
         for node in scope.nodes:
             if not isinstance(node, ast.Call):
                 continue
-            match = self._match_endpoint(node)
+            match = self._match_endpoint(node, scope)
             if match is None:
                 continue
             ref = match
@@ -627,18 +630,23 @@ class _FileScanner:
                 )
             )
 
-    def _match_endpoint(self, call: ast.Call) -> EndpointRef | None:
+    def _match_endpoint(self, call: ast.Call, scope: _Scope) -> EndpointRef | None:
         func = call.func
-        if not isinstance(func, ast.Attribute):
+        if isinstance(func, ast.Attribute):
+            operation = func.attr
+        elif isinstance(func, ast.Name):
+            owner = scope.owner(func.id)
+            operation = owner.http_methods.get(func.id) if owner else None
+        else:
             return None
         positional = [a for a in call.args if not isinstance(a, ast.Starred)]
         if len(positional) != len(call.args):
             return None  # *args: cannot tell which argument is the URL
         keywords = {kw.arg: kw.value for kw in call.keywords if kw.arg is not None}
-        if func.attr in _HTTP_METHODS:
-            method = func.attr.upper()
+        if operation in _HTTP_METHODS:
+            method = operation.upper()
             url = positional[0] if positional else keywords.get("url")
-        elif func.attr == "request":
+        elif operation == "request":
             method_node = positional[0] if positional else keywords.get("method")
             if not _is_str(method_node):
                 return None

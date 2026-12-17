@@ -32,6 +32,8 @@ import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from driftpilot.credentials import groq_key
+
 AGENTIC_DIR = Path(__file__).resolve().parent
 REPO_ROOT = AGENTIC_DIR.parent.parent
 WORK_DIR = AGENTIC_DIR / ".work"
@@ -65,7 +67,7 @@ class Demo:
     @property
     def env(self) -> dict[str, str]:
         return {
-            **os.environ,
+            **{k: v for k, v in os.environ.items() if k != "GROQ_API_KEY"},
             "PARCELHUB_BASE_URL": self.base_url,
             "PARCELHUB_API_KEY": API_KEY,
             "PYTHONIOENCODING": OUTPUT_ENCODING,
@@ -89,13 +91,16 @@ def free_port() -> int:
         return sock.getsockname()[1]
 
 
-def run(demo: Demo, label: str, args: list[str], *, cwd: Path = WORK_DIR, show: bool = True):
+def run(demo: Demo, label: str, args: list[str], *, cwd: Path | None = None, show: bool = True):
     """Run a command, show its output, return (exit code, output)."""
     say(f"\n$ {label}")
+    env = demo.env
+    if args == py("-m", "driftpilot", "-c", "driftpilot.yaml", "fix", "--llm-only"):
+        env["GROQ_API_KEY"] = groq_key(REPO_ROOT)
     done = subprocess.run(
         args,
-        cwd=cwd,
-        env=demo.env,
+        cwd=cwd or WORK_DIR,
+        env=env,
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -213,10 +218,16 @@ def start_server(demo: Demo) -> subprocess.Popen:
 def tests(demo: Demo, stage: str, should_pass: bool) -> None:
     code, _ = run(demo, "pytest -q shipdesk", py("-m", "pytest", "-q", "shipdesk"))
     word = "pass" if should_pass else "fail"
-    expect(demo, stage, f"the app's tests {word}", (code == 0) == should_pass)
+    expect(demo, stage, f"the app's tests {word}", code == (0 if should_pass else 1))
 
 
-def ai_fix_and_pr(demo: Demo, stage: str, *, breaking: int, safe: int) -> str:
+def board(demo: Demo, stage: str) -> str:
+    code, output = run(demo, "ShipDesk", py("shipdesk/main.py"))
+    expect(demo, stage, "dispatch board rendered", code == 0 and bool(output.strip()))
+    return output.strip()
+
+
+def ai_fix_and_pr(demo: Demo, stage: str, reference: str, *, breaking: int, safe: int) -> str:
     code, output = driftpilot(demo, "check")
     expect(demo, stage, "check exits 1: the API drifted", code == 1)
     summary = report_summary(demo)["summary"]
@@ -227,10 +238,18 @@ def ai_fix_and_pr(demo: Demo, stage: str, *, breaking: int, safe: int) -> str:
 
     say("\n... the model is now rewriting the code (this is a real model call)")
     code, output = driftpilot(demo, "fix", "--llm-only")
-    expect(demo, stage, "fix --llm-only exits 0: every finding fixed and verified", code == 0,
-           "the model's fix was rolled back; run the demo again (models vary)")  # fmt: skip
+    if code:
+        patch = WORK_DIR / ".driftpilot" / "reports" / "fix.patch"
+        if patch.exists() and patch.stat().st_size:
+            say("Unverified proposal:")
+            say(patch.read_text(encoding="utf-8"))
+            say("End of proposal")
+    expect(demo, stage, "model repair verified", code == 0)
     expect(demo, stage, "the model, not a rule, made every fix", "fixed by " in output)
     tests(demo, stage, should_pass=True)
+    actual = board(demo, stage)
+    expect(demo, stage, "dispatch output matches v1", actual == reference)
+    say(git(demo, "diff", "--", "shipdesk"))
     code, _ = driftpilot(demo, "check")
     expect(demo, stage, "check is clean after the fix", code == 0)
 
@@ -255,18 +274,19 @@ def walk_through(demo: Demo) -> None:
     code, _ = driftpilot(demo, "snapshot")
     expect(demo, "v1", "snapshot exits 0", code == 0)
     tests(demo, "v1", should_pass=True)
+    reference = board(demo, "v1")
     git(demo, "add", "-A")
     git(demo, "commit", "-q", "-m", "ShipDesk on ParcelHub v1")
 
     heading("v2: renamed field, weight in grams, flattened destination")
     switch_version(demo, "v2")
     tests(demo, "v2", should_pass=False)
-    first = ai_fix_and_pr(demo, "v2", breaking=3, safe=3)
+    first = ai_fix_and_pr(demo, "v2", reference, breaking=3, safe=3)
 
     heading("v3: auth moves to a Bearer header, paging moves to cursors")
     switch_version(demo, "v3")
     tests(demo, "v3", should_pass=False)
-    second = ai_fix_and_pr(demo, "v3", breaking=2, safe=0)
+    second = ai_fix_and_pr(demo, "v3", reference, breaking=2, safe=0)
     expect(demo, "v3", "each API change got its own branch", first != second, f"{first} {second}")
 
     heading("result")
@@ -281,9 +301,9 @@ def main() -> int:
     parser.add_argument("--attempts", type=int, help="model attempts per fix (default: 3)")
     options = parser.parse_args()
 
-    if not os.environ.get("GROQ_API_KEY"):
+    if not groq_key(REPO_ROOT):
         say("GROQ_API_KEY is not set. This demo calls a real model.")
-        say("Get a key at console.groq.com, then in PowerShell:")
+        say("Set GROQ_API_KEY in the project root .env or in PowerShell:")
         say('    $env:GROQ_API_KEY = "gsk_..."')
         return 2
 

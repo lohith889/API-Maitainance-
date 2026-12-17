@@ -1,166 +1,93 @@
-# DriftPilot: plan
+# DriftPilot product plan
 
-Updated 2026-12-16. This file is the overview: what we're building, in what order, and what changed from the original plan.
+A Python team should discover API dependencies in an existing checkout, decide which endpoints to monitor, and receive a tested migration as a draft pull request. The CLI and CI workflow are the primary interfaces. The dashboard demonstrates the workflow. Runtime instrumentation and MCP are optional.
 
-- **Detailed spec:** [CLAUDE.md](CLAUDE.md) holds the module interfaces, the classification table, and every test for every phase. Agents work from it. If the two files disagree, CLAUDE.md wins; fix plan.md.
-- **User docs:** [README.md](README.md).
+[Previous demo and compatibility results](docs/history/demo-milestone.md) | [Architecture](docs/architecture.md) | [User guide](README.md)
 
----
+## Implementation record ? 17 December 2026
 
-## 1. Goal
+Phases 1 and 2 are implemented for direct requests and HTTPX integrations. Phase 3 has a working experimental CLI. Independent validation remains open. The [autonomous Python repair agent](docs/autonomous-agent.md) takes priority over broader monitoring.
 
-Build **DriftPilot**, a Python CLI for a gap that dependency tools like Dependabot miss: a third-party JSON/HTTP API can change its behaviour while your package versions stay the same. DriftPilot catches the four common cases:
+| Gate | Evidence on Windows with Python 3.11 |
+| --- | --- |
+| Reusable engine | 297 passed across CLI, classification, comparison, fixers, LLM and watcher tests. |
+| Discovery and source analysis | 253 passed across the initial onboarding cases and usage tests. |
+| Integration | `python -m pytest -q --tb=short` passed 831 tests with one Starlette deprecation warning. |
+| Expanded onboarding | `python -m pytest tests/test_onboarding.py -q` passed all 8 cases, including three added after the full run started. Counts overlap. |
+| Wheel | Built and installed the wheel into a separate environment. The temporary catalog consumer made zero requests during onboarding. After explicit opt-in the original contract passed, then a price rename yielded one breaking change. |
+| Static checks | `ruff check .` passed. |
 
-- renamed response keys
-- changed field types
-- auth moving from a query parameter to a header
-- changed pagination
+Discovery found no supported calls in installed HTTPX, Anthropic, FastAPI or Starlette library sources. Those packages are not representative consumer applications. The Anthropic SDK, for example, delegates through methods such as `self._post`. Zero calls is inconclusive. Phase 3 must investigate indirect consumers. Phase 4 will add runtime evidence to improve discovery.
 
-It then decides which changes break *this* codebase and patches the mechanical ones, keeping a patch only if the project's own tests pass.
+## Delivery and testing
 
-**v1 is done when** the PayFlow demo runs end to end on Windows, macOS and Linux, and the full test suite and `ruff` pass:
+The first implementation milestone covers phases 1 and 2. Each phase starts with regression cases and ends with its gate below. Record commands, results and gaps before starting the next phase. Run Ruff and the offline suite on integration, then the local end-to-end suite and installed wheel on release. Keep live providers separate from ordinary tests. Retain CLI flags, baseline formats and existing model-only verification.
 
-- **v2 drift** (key rename + type change): rated BREAKING, auto-fixed, and the consumer's tests pass.
-- **v3 drift** (auth move + pagination change): rated BREAKING. The auth fix is applied, then rolled back because the pagination change still fails the tests, and the report shows a pagination suggestion. With `--llm`, Claude drafts the pagination rewrite, kept only if the tests pass.
+### 1. Reusable analysis engine
 
-## 2. How it works
+Move shared consumer scanning and classification out of CLI commands. Make results callable by automation, including findings, usage evidence and warnings. Keep network requests, terminal rendering and file mutation separate. Scan again before every repair.
 
-```text
-snapshot  probe endpoints → baseline contract (field paths + types + presence, status, auth placement, pagination)
-scan      read Python source (AST) → call sites, fields read, how they are used, auth & pagination sites
-check     probe again → diff vs baseline → classify each change BREAKING / RISKY / SAFE for this code → report
-fix       auto-fix (rename key, coerce type, move auth) → re-scan + run tests → keep, or roll back everything
-accept    observed contract becomes the new baseline; the old one goes to history/
-watch     optional runtime httpx hook: logs drift seen in real traffic, never raises, never logs values
-```
+Gate: compare API and CLI results, exercise missing observations, unresolved reads, offline checks, model-only repairs and rollback. Confirm no demo imports in the installed package.
 
-## 3. Project layout
+### 2. Repository onboarding
 
-Legend: `+` new since the original plan · `~` changed from the original plan · no mark = as originally planned
+Add offline discover, init and doctor commands for Python repositories. Report literal HTTP calls, dynamic targets and unsupported files with locations. Generate reviewable YAML without credentials or query strings. Require explicit endpoint opt-in. Preserve existing configuration. Explain missing code, tests, baseline coverage and incomplete setup.
 
-```text
-pyproject.toml        ~ deps: httpx, typer, rich, pyyaml, pydantic
-                        extras: demo(fastapi, uvicorn) · dev(pytest, ruff, fastapi, uvicorn) · llm(anthropic)
-README.md             ~ why → how, quickstart, demo, config & CLI reference, safety, limitations
-CLAUDE.md             + build spec for agents: rules, interfaces, phases, tests, progress, decisions
-plan.md               + this overview
-.gitignore            +
-src/driftpilot/
-  __init__.py         + __version__
-  __main__.py         + enables `python -m driftpilot`
-  config.py           ~ pydantic models for driftpilot.yaml; ${ENV} interpolation; secrets as SecretStr;
-                        webhook endpoints (samples + handler)
-  shape.py            ~ JSON → path → TypeInfo{type_counts, item_count, example_hashes}; presence derived; merge
-  contract.py         ~ Contract per endpoint (shape, status, error, auth, pagination);
-                        .driftpilot/{baseline,observed,history}/; accept
-  probe.py            ~ canary prober: GET/HEAD only by default; auth fallback on 401/403;
-                        pagination detection (page / cursor / link / offset); secrets never leak
-  diff.py             ~ old vs new contract → Change list; collapse removed objects;
-                        rename heuristic with confidence; pagination changes folded into one finding
-  usage.py            ~ AST scanner: call sites, field reads with access + usage context, exact byte spans,
-                        auth & pagination sites, same-module flow (returns / params / append / extend)
-  classify.py         ~ Change × usage → BREAKING / RISKY / SAFE via a 20-row table; untraceable → RISKY;
-                        fix plan auto | assisted | none
-  fixers/
-    __init__.py       + run_fix (plan → apply → re-scan → tests → keep or roll back), attach_suggestions
-    edit.py           ~ byte-range splice engine: hash-checked, all-or-nothing, rollback, unified patch
-    rename_key.py       auto fix
-    type_coerce.py      auto fix (wraps str() / int() / float())
-    auth_move.py        auto fix (query ↔ header)
-    pagination.py       suggestion only
-    llm.py            ~ opt-in (--llm); structured output; same verification gate
-  report.py           ~ rich terminal output + drift-report.md + drift-report.json (redacted, deterministic)
-  watch.py            ~ instrument(httpx.Client / AsyncClient): fail-open, dedup, events.jsonl;
-                        observe() for webhook payloads
-  cli.py              ~ snapshot | scan | check | fix | accept · exit codes 0 / 1 / 2
-demo/
-  provider/app.py     PayFlow fake API with v1 / v2 / v3 behaviour + POST /__admin/version
-  consumer/billing.py ~ exact source fixed in CLAUDE.md §5.2 (golden tests depend on its line numbers)
-  consumer/test_billing.py
-  consumer/pytest.ini + makes the consumer its own pytest project
-  driftpilot.yaml
-  run_demo.py         ~ replaces run_demo.sh; cross-platform; copies the consumer to demo/.work/
-examples/github-workflow.yml   daily check → fix → PR with gh (example only, not run here)
-tests/                ~ conftest.py + 15 test files (see §4)
-```
+Gate: exercise a fresh consumer outside the demo, duplicate endpoints, private hosts, aliases, dynamic URLs, malformed files, virtual environments, secrets, write methods and repeated initialization. Load generated YAML with the real parser. Verify no source execution or outbound requests. Test the installed CLI outside this checkout.
 
-**Test files.**
-- From the original plan: `conftest.py`, `test_shape.py`, `test_diff.py`, `test_usage.py`, `test_fixers.py`, `test_watch.py`, `test_llm.py`, `test_e2e.py`.
-- Added: `test_config.py`, `test_contract.py`, `test_provider.py`, `test_probe.py`, `test_demo_consumer.py`, `test_classify.py`, `test_report.py`, `test_cli.py`.
+### 3. Autonomous repository repair
 
-## 4. Phases
+Build a tool-using LLM agent that explores unfamiliar Python repositories, traces affected dependencies, plans and applies multi-file repairs in isolation, verifies behavior, and reports the result to the developer without per-step guidance. Start with existing drift evidence. The current function-level workflow remains available.
 
-Phases run one at a time, in order. In each phase the agent writes the listed tests first, implements, and runs the gate. A phase is done only when:
+Follow the [detailed milestones and release gates](docs/autonomous-agent.md). Begin with a held-out multi-package failure and a trusted verification boundary. A verified outcome requires independent evidence. Uncertain cases must produce a useful report.
 
-- its tests pass
-- the **whole** suite passes, earlier phases included
-- `ruff check .` is clean
+#### Phase 3 implementation record
 
-The agent then ticks the phase in CLAUDE.md §8 and stops to report. The full test list for each phase is in CLAUDE.md §7. The size column is a rough relative estimate.
+[Operator guide](docs/agent-guide.md) | [Live evaluation](docs/evaluations/freight.md)
 
-| # | Phase | Builds | Tests (written first) | Done when, key checks | Size |
-|---|---|---|---|---|---|
-| 0 | Scaffold & config | `pyproject.toml`, package skeleton, `config.py`, CLI stubs | `test_config.py` | Config loads with defaults; `${ENV}` works; errors name the bad field; the secret never appears in repr; `python -m driftpilot --help` works | S |
-| 1 | Shapes & contracts | `shape.py`, `contract.py` | `test_shape.py`, `test_contract.py` | Path grammar, presence, merging; `"1001"` and `1001` hash the same; no raw values stored; contract files byte-identical across saves; accept moves the old baseline to history | S |
-| 2 | Provider, prober, `snapshot` | `demo/provider/app.py`, demo consumer + config, `probe.py`, `snapshot` | `test_provider.py`, `test_probe.py` | v1 contract (3 pages, page-style pagination, query auth); v3 auth move and cursor pagination detected; POST endpoints never probed; secret never leaked; `snapshot` writes the baseline | M |
-| 3 | Diff engine | `diff.py` | `test_diff.py` | v1 → v2 is exactly {rename `amount` with confidence ≥ 0.7, type change `number`, `memo` removed, `currency` added}; v2 → v3 is exactly {auth change, pagination change with its field changes folded in}; no values in any change | M |
-| 4 | Usage scanner A | `usage.py` (single scope); checks the demo files from Phase 2 | `test_usage.py`, `test_demo_consumer.py` | Call-site matching (URL variants, path templates, methods); reads and their usage contexts; byte-exact spans in CRLF and non-ASCII files; auth and pagination sites; the consumer works on v1 and breaks on v2 and v3 | L |
-| 5 | Usage scanner B | interprocedural flow within a module | `test_usage.py` (additions) | Values tracked through returns, parameters, `extend` and `append`; calls into first-party modules become unresolved; the golden scan of `billing.py` matches | L |
-| 6 | Classify, report, `scan` / `check` / `accept` | `classify.py`, `report.py`, three CLI commands | `test_classify.py`, `test_report.py`, `test_cli.py` | Every table row tested; untraceable usage becomes RISKY; demo v2 gives 2 BREAKING (auto) + 2 SAFE; reports are deterministic and redacted; exit codes 0 / 1 / 2 | M |
-| 7 | Fixers & `fix` | `fixers/*`, `fix` | `test_fixers.py` | Byte-exact splices; all-or-nothing with hash check and rollback; exact outputs for rename / coerce / auth-move; v2 fixed end to end; v3 rolls back and shows the suggestion | L |
-| 8 | Watcher & webhooks | `watch.py`, webhook handler seeding, `check --events` | `test_watch.py` | One event per distinct drift; fails open on every error; no values logged; async client supported; webhook `observe()` works | M |
-| 9 | Claude-assisted fixes | `fixers/llm.py`, `fix --llm` | `test_llm.py` (fake client) | Never called without `--llm`; request shape (`claude-opus-5-5`, refusal fallback, structured output); secrets redacted; bad proposals rejected; rollback when tests fail | M |
-| 10 | E2E demo, CI example, docs | `run_demo.py`, `test_e2e.py`, workflow example, README pass | `test_e2e.py` | Full v1 → v2 → v3 flow with exact exit codes against a live local server; demo sources untouched; no secret in any artifact; `run_demo.py --non-interactive` exits 0 | M |
+| Stage | Implemented and tested | Remaining scope |
+| --- | --- | --- |
+| 3A | Freight replay with typed parser, mapper, legacy inputs and same-route decoy. Incorrect controls fail. | Compare with a live legacy fixer, beyond the dry-run baseline. |
+| 3B | Immutable Python snapshot, WSL/Linux Bubblewrap runner, timeout, network and path checks. | Additional dependency recipes and platform coverage. |
+| 3C | AST imports, aliases, re-exports, symbols, endpoint candidates and bounded reads. | Dynamic dispatch and precision/recall on independent repositories. |
+| 3D | Groq-driven tool selection, plan revision, tool, time and input limits, cancellation and progress. | Durable resume, job deduplication, spend accounting and automatic event dispatch. |
+| 3E | Multi-file in-memory edits, protected tests, syntax/import checks, review diff. | New regression test authoring and broader semantic scope validation. |
+| 3F | Independent checks, original test rerun, fresh scan, stale evidence rejection. | Flaky suite handling, third-party runners and strict public API compatibility. |
+| 3G | CLI run, status and report with Markdown, JSON and patch artifacts. | Remote delivery remains in phase 5. |
+| 3H | One synthetic scenario, two live attempts with one verified candidate. | Repeated frozen-version trials across independent repositories. |
 
-**Running a phase:**
-1. Start a fresh agent session and say: *"Do the next phase in CLAUDE.md."*
-2. The agent writes the tests, implements, runs the gate, ticks §8, and reports. It does not commit unless asked.
-3. Review the report (and the diff, if the folder is a git repo), then start the next phase.
-4. If an agent proposes changing the spec, decide first. Accepted changes go into CLAUDE.md §9, and into this file if the phases or the layout change.
+Windows Python 3.11 validation: the full suite passed 854 tests and skipped two opt-in sandbox tests. The expanded agent suite subsequently passed 26 tests including both real sandbox tests with DRIFTPILOT_SANDBOX_TEST=1. Counts overlap. Both runs emitted the existing Starlette deprecation warning. Ruff passed. The installed wheel produced an offline incident report from a separate checkout. Keep automatic publishing disabled.
 
-## 5. Demo storyline (PayFlow)
+### 4. Monitoring and evidence quality
 
-| Stage | What the provider changes | What DriftPilot does |
-|---|---|---|
-| v1 | Baseline: `amount`, `number: "1001"`, `memo`, `?api_key=`, `?page=` + `has_more` | `snapshot` records the contract. The consumer's tests pass. |
-| v2 | `amount` → `amount_due`, `number` becomes an int, `memo` removed, `currency` added | `check` reports 2 BREAKING + 2 SAFE (exit 1). `fix` renames the key and wraps `str(...)`, and the tests pass. `check` then exits 0, and `accept` adopts v2. |
-| v3 | Auth moves to `Authorization: Bearer`; pagination moves to `cursor` / `next_cursor` | `check` reports 2 BREAKING. `fix` applies the auth fix, but the tests still fail on pagination, so it rolls back everything (exit 1) and the report shows a pagination suggestion. `fix --llm` can finish the job, still behind the tests. |
+Implement scheduled snapshots with sample history, confidence thresholds for optional fields and separate outage and schema events. Add OpenAPI comparison and provider preview headers. Extend the optional watcher to publish bounded, redacted shape events. Keep internal provider PR checks separate from scheduled external probes.
 
-## 6. Changes from the original plan
+Gate: replay intermittent fields, pagination changes, timeouts, 401s and incompatible schema changes. Measure false alerts and missed changes against labelled fixtures. Confirm the watcher fails open and never records values. A failed observation must not replace a baseline.
 
-| Area | Original plan | Updated plan | Why |
-|---|---|---|---|
-| Demo runner | `run_demo.sh` | `run_demo.py` | The dev machine is Windows; Python runs everywhere |
-| Fix safety | Byte-offset splice engine | Re-scan in the same process and check each file's SHA-256 before every splice; all-or-nothing; roll back if tests fail; edit only under `code.paths` | Offsets saved from an earlier scan would corrupt files that changed since |
-| Usage analysis | Field paths read, usage context | Plus how each value is used (concatenated, formatted, arithmetic, compared…), exact byte spans, and tracking within a module; untraceable reads are flagged | Severity and the type fix depend on use: str → int is SAFE in `f"{n}"` but BREAKING in `"INV-" + n` |
-| Classification | BREAKING / RISKY / SAFE | An explicit 20-row decision table; anything untraceable is RISKY, never SAFE | Predictable and testable; unknown usage should never look safe |
-| Shape model | `types, count, presence, example_hashes` | `type_counts` + `item_count`; presence is derived | Merging samples becomes exact addition |
-| Pagination | Detection in the prober | Related field changes fold into one `pagination_changed` | One provider change should give one finding, not four |
-| Probing | Configured auth, then alternative placements | Plus GET/HEAD only by default, caps on pages and auth attempts, delays, secret-safe error text | A canary prober must be harmless |
-| Privacy | Not covered | Secrets redacted everywhere; example values stored only as hashes; the watcher logs no bodies, query strings or headers | Reports end up in PRs and CI logs |
-| Webhooks | Not covered | Webhook endpoints built from sample payloads, plus `observe()` and handler-based usage | The problem statement names webhook failures |
-| CLI | 5 commands | Plus exit codes 0 / 1 / 2, `--fail-on`, `--offline`, `--dry-run`, `--events` | CI needs predictable exit codes |
-| LLM fixer | `llm.py` | Opt-in `--llm`; structured output; `claude-opus-5-5` with server-side refusal fallback; same test gate | Model output is never applied unverified |
-| Tests | 7 test files, unphased | 15 test files, written first in each phase; no internet; in-process provider | The prober, classifier, contracts and CLI had no tests in the original list |
-| Phasing | Not covered | 11 gated phases, with the usage scanner split in two | The scanner is the riskiest module |
+### 5. GitHub automation
 
-## 7. Risks and mitigations
+Package a reusable workflow with scheduled and manual triggers. Run checks with read access. Give only the publishing step permission to create a draft PR. Deduplicate by repository, contract change and affected consumer. Store reports, document a review and rollback process and update baselines only through reviewed changes.
 
-| Risk | Mitigation |
-|---|---|
-| Python is dynamic, so the usage scanner misses or misreads usage | A fixed list of supported patterns; everything else becomes unresolved and therefore RISKY; a golden test on the demo; two phases for the scanner |
-| The rename heuristic pairs unrelated fields | A confidence score, with auto-fix only at ≥ 0.7; tests for unrelated pairs and for low-confidence renames |
-| A dependency doesn't support Python 3.14 (the dev machine) | The Phase 0 gate installs and imports everything; the target is Python 3.10+; `ast.Constant` only |
-| Windows quirks: paths, CRLF, subprocess quoting | Edits on bytes, `sys.executable`, `pathlib`, a `{python}` placeholder in the test command, CRLF and non-ASCII tests |
-| Flaky e2e tests (server start-up, ports) | A free port, a health-check wait with a timeout, the server stopped in `finally`, and an `e2e` marker to run them separately |
-| A fix breaks user code | All-or-nothing edits, a re-scan check, the project's tests as a gate, and `--dry-run` to preview the patch |
-| LLM output is wrong, or the LLM is unavailable | Opt-in only; the proposal must be the same function and must parse; re-scan plus tests; unavailability is reported cleanly |
-| Scope creep | One phase at a time; extras go to the roadmap |
+Gate: test repeated runs, concurrent incidents, fork PRs without secrets, missing permissions and failed repairs in a disposable repository. Verify no unrelated files are staged, no automatic merge occurs and a second run updates the same incident.
 
-## 8. Out of scope for v1 (roadmap)
+### 6. MCP interface
 
-- Preview probing: send the provider's "next version" header to catch breakage before it ships.
-- Runtime watchers for `requests` and `aiohttp`.
-- A TypeScript usage scanner.
-- Importing an OpenAPI spec as the baseline.
-- GraphQL, gRPC and XML APIs.
+Expose discovery, status, findings and repair preview from the same engine. Scope access to authorized workspaces. Separate tools that mutate files, call providers or publish changes and require explicit approval. Keep scheduling independent.
+
+Gate: contract-test tool schemas and errors, path boundaries, cancellation, redaction and parity with CLI findings. Confirm read-only tools cannot execute repository code or initiate model calls.
+
+### 7. Independent pilots and release
+
+Use a separately maintained Python application, a provider sandbox and two cooperating internal services. Pin provider versions and label expected outcomes before testing. Compare discovery coverage, false positives, time to detection, verified repairs, review decisions and cost against a manual baseline.
+
+Gate: publish measured results, limitations and reproduction steps. Verify wheels on supported Python versions and operating systems, upgrade from prior state and rollback. Do not claim untested platform support.
+
+### 8. Team deployment
+
+Introduce a least-privilege GitHub App, installation-scoped storage, worker queues and an internal service dependency graph. Show incident history and evidence in the dashboard. Provide retention, deletion and audit controls.
+
+Gate: prove tenant isolation, installation revocation, webhook replay protection, retry idempotence and coordinated provider/consumer migrations. Pilot with one team before broader deployment.
+
+## Scope and recovery
+
+A phase can ship independently when its gate passes. Preserve previous commands and data while adding new entry points. If a gate fails, fix it or document the blocker and keep that feature out of automatic workflows. Production traffic interception and autonomous merging are outside this plan.

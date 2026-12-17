@@ -2,7 +2,9 @@
 
 **Find third-party API changes that will break your code, before production does, and patch the simple ones automatically.**
 
-> **Status: v0.1.0, feature complete.** Every command, the runtime watcher, webhook handler tracing, `fix --llm` and the end-to-end demo work, and the whole test suite passes (`python -m pytest -q`). Two things have not been exercised for real: the code has only been run on Python 3.14 (it is written for 3.10+, checked statically, and CI should run it on 3.10), and `fix --llm` has been tested against the Anthropic SDK's request shape and a mock transport, never against the live API. How it was built, phase by phase, is in [CLAUDE.md](CLAUDE.md).
+[Application setup](docs/application-setup.md) | [Agent progress and pending work](docs/agent-progress.md) | [Monitoring handoff](docs/pre-agent-handoff.md) | [Master roadmap](plan.md)
+
+The repository agent is an opt-in preview for Python. The [freight evaluation](docs/evaluations/freight.md) documents its live verification results and limitations. The original ShipDesk demonstration is a separate workflow.
 
 ---
 
@@ -96,7 +98,56 @@ Key ideas:
 - **Fixes are surgical.** Edits are byte-range splices taken from AST positions. Only the exact tokens change, and comments, formatting, encodings and CRLF line endings are left alone. Every fix is checked: the file must still parse, the finding must be gone on a fresh scan, and your tests must pass. Otherwise every file is restored byte for byte.
 - **Conservative by default.** Anything DriftPilot can't trace is RISKY, never SAFE.
 
+## Repository repair agent preview
+
+Run `driftpilot agent run` for an offline inventory of a saved incident. The
+[agent guide](docs/agent-guide.md) describes the optional Groq tool loop, Linux
+or WSL Bubblewrap runner, independent unittest checks and review-only patch
+delivery. This is an experimental path for single-endpoint incidents. It is
+separate from the original function-level fixer and the ShipDesk dashboard.
+See the [live freight evaluation](docs/evaluations/freight.md) for the patch and review findings.
+
 ## Quickstart
+
+### Connect an existing Python project
+
+Install from a local checkout with `python -m pip install .` in this repository,
+then change to the consumer repository. The onboarding commands work offline.
+
+```bash
+driftpilot discover
+driftpilot discover --json
+driftpilot init
+driftpilot doctor
+```
+
+- `discover [directory]` lists call sites in Python source without importing the
+  application. It recognizes common requests and HTTPX imports, literal URLs,
+  simple base constants and HTTPX clients with literal base URLs. It skips
+  virtual environments, test directories and hidden directories. URLs assembled
+  at runtime can be unresolved. Wrappers, injected clients and SDK calls may be
+  missed. An empty list does not prove a project has no API dependencies.
+- `init [directory]` creates a new `driftpilot.yaml`. It combines duplicate routes
+  and leaves every probe disabled. An existing file is preserved. Query strings,
+  request headers and embedded credentials are excluded. Review hostnames and
+  paths for sensitive identifiers before sharing the inventory.
+- Edit the draft. Check the origin and method, add required parameters and
+  environment references for credentials, and enable `probe: true` on selected
+  read-only sandbox endpoints. Set `verify.test_command` to the consumer test
+  command before using model repairs. Generated endpoint IDs should stay stable
+  once you record a baseline. Resolve duplicate method/path matches by
+  separating configurations and narrowing source paths.
+- `doctor [-c path]` checks local setup. Exit 1 indicates blockers such as no
+  active endpoints, missing source paths or ambiguous routes. Missing baselines
+  and test commands are advisory for monitoring. Exit 2 indicates a configuration
+  or tool failure. Doctor does not contact services or execute the test command.
+
+After review, run `driftpilot scan` to inspect consumer coverage, then
+`driftpilot snapshot` to record the first approved baseline. Use
+`driftpilot check` for later comparisons. Keep unresolved findings under review.
+A probe can contact a remote service, while discovery cannot.
+
+### Try the bundled examples
 
 Requires Python 3.10+.
 
@@ -143,6 +194,52 @@ driftpilot accept       # adopt the new behaviour as the baseline
 Use a **sandbox or test-mode key** for probing, never a production key with write access.
 
 ## Demo
+
+### Interactive repair dashboard
+
+From this checkout with the development dependencies installed, run
+`python -m demo.dashboard.server` and visit [the dashboard](http://127.0.0.1:8790).
+On Windows you can use `.\.venv\Scripts\python.exe -m demo.dashboard.server`.
+
+**Recorded run** opens the saved Groq demonstration without using credits.
+Select v1 for the original board, v2 for the schema and unit changes, or v3 for
+authentication and pagination. Switch between the source diff and the checks.
+
+**Run live demo** asks for confirmation before sending ShipDesk functions and test
+feedback to Groq. Set `GROQ_API_KEY` in the root `.env` first. The key indicator
+checks for a value only. Model-generated Python runs with your local permissions.
+The runner uses a fresh temporary Git repository, then removes it. The dashboard
+keeps the latest result in memory until another run starts or the server stops.
+Leave the server running through completion. Press Ctrl+C afterward to stop it.
+
+Refresh the page to reconnect to the latest run. If a run stops, check its status
+before retrying. A connection failure means the server could not reach Groq.
+A rejected repair may display an **Unverified proposal** for inspection.
+Only **Matches v1** confirms the original dispatch output was reproduced.
+Switch to **Recorded run** to inspect a completed example without another request.
+
+### Command-line shipping demo
+
+Run this from the project root after installing the development dependencies and setting
+`GROQ_API_KEY=your_key_here` in the project root `.env`. The CLI looks in the current directory. An environment variable takes precedence. Git must be on your PATH.
+
+```powershell
+.\.venv\Scripts\python.exe demo/agentic/run_agentic_demo.py --keep
+```
+
+The runner starts ParcelHub locally and prints the ShipDesk dispatch board on v1.
+After the v2 and v3 upgrades, look for failing consumer tests, the proposed code changes,
+and the restored board. Each repair must reproduce the v1 board. The runner uses
+`fix --llm-only` and stops if the model cannot provide a verified repair. Groq receives
+affected functions and may receive test output on retries. The next run replaces
+`demo/agentic/.work`, including any retained local review branches.
+
+For an offline integration check, run
+`python -m pytest tests/test_agentic.py -k full_demo -q`. This test serves scripted
+chat responses locally. It exercises the transport and patch workflow without measuring
+a live model's ability to generate code.
+
+### PayFlow walkthrough
 
 **Try it yourself, in a browser:**
 
@@ -326,6 +423,7 @@ The sandbox key comes from a repository secret and reaches DriftPilot only as th
 - **Secrets stay in the environment.** Auth values are never written to contracts, reports, events, logs or prompts.
 - **Example values are stored as truncated SHA-256 hashes.** Low-entropy values (small numbers, enums) can be guessed from their hashes. For sensitive APIs, set `probe.store_examples: false` (rename detection then relies on names and types).
 - **Fixes are all-or-nothing.** DriftPilot only edits files under `code.paths`, and rolls everything back if parsing, re-scanning or your tests fail.
+- **Model verification** ? The CLI requires a nonblank `verify.test_command` for model edits and rejects `--no-verify` with either model flag. Dry runs remain available.
 - **The model is opt-in** (`fix --llm` or `--llm-only`; no client is created without it, and a dry run never calls it). It receives only the affected function and a description of the change (paths and types, never values), plus, on a retry, the tests' output and its own previous code, with secrets redacted, in one request per function. Its answer is used only if it keeps the function's name and parameters, defines nothing else, adds no imports and parses. Credentials: for Claude run `ant auth login` or set `ANTHROPIC_API_KEY`; for Groq set `GROQ_API_KEY`. **Your function source and test output do leave your machine** (to Anthropic or Groq, whichever `llm.provider` names): don't use `--llm` on code you may not share.
 
 ## Limitations
@@ -375,7 +473,7 @@ tests/
 
 ## Development
 
-[plan.md](plan.md) gives an overview of the build plan. The interfaces between modules and the tests that gate each phase are in [CLAUDE.md](CLAUDE.md).
+Start with the [current plan](plan.md). The [original plan](docs/history/plan.md) and [build specification](CLAUDE.md) document the inherited design.
 
 ```bash
 python -m pytest -q                # full suite, including the e2e tests (about 25 s more)
